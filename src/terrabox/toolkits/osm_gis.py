@@ -1134,6 +1134,7 @@ def show_index_layer_handler(arguments: Dict[str, Any], context: Any, account: A
     plt.title(f"{index_type} Layer: {layer_name}")
     plt.axis("off")
     plt.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
     plt.savefig(out_file, dpi=300, bbox_inches="tight", pad_inches=0)
     plt.close()
     return {

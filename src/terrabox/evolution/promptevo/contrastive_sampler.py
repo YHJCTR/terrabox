@@ -24,7 +24,12 @@ def default_render(trace: Trace, budget_chars: int = 1600) -> str:
             step += 1
             think = strip_think(s.text).replace("\n", " ")[:160]
             if s.tool:
-                args = ",".join((s.args or {}).keys())
+                if isinstance(s.args, dict):
+                    args = ",".join(str(k) for k in s.args.keys())
+                elif s.args:
+                    args = str(s.args).replace("\n", " ")[:60]
+                else:
+                    args = ""
                 lines.append(f"[{step}] {s.tool}({args}){' [ERROR]' if s.errored else ''}  «{think}»")
             else:
                 lines.append(f"[{step}] (no call) «{think}»")

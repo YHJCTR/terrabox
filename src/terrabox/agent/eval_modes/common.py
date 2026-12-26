@@ -95,6 +95,20 @@ def parse_sft_actions(content: str) -> list[dict]:
     return calls
 
 
+def render_task_question(question, images=(), data_files=(), data_dir=""):
+    """Render the task and visible file references used in OEA rollouts."""
+    from pathlib import Path
+
+    if images:
+        question += f"\n\n[Image files: {', '.join(images)}]"
+    if data_files:
+        question += f"\n\n[Data files available in: {data_dir}]\n"
+        question += f"[Files: {', '.join(Path(path).name for path in data_files[:20])}]"
+        if len(data_files) > 20:
+            question += f" ... and {len(data_files) - 20} more"
+    return question
+
+
 def _extract_experience_recommended_tools(hint: str) -> list[str]:
     tools: list[str] = []
     seen: set[str] = set()

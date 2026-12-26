@@ -392,6 +392,8 @@ class ContrastiveOptimizer:
         llm: Optional[LLMClient] = None,
         meta_prompt_version: str = "v1",
         protocol_mode: str = "legacy",
+        patch_render_mode: Optional[str] = None,
+        patch_evidence_label: str = "Paired base/stage1 attribution evidence",
     ):
         if llm is None:
             from ..shared.llm_client import EvolutionLLMClient
@@ -399,6 +401,8 @@ class ContrastiveOptimizer:
         self.llm = llm
         self.meta_prompt_version = meta_prompt_version
         self.protocol_mode = protocol_mode
+        self.patch_render_mode = patch_render_mode
+        self.patch_evidence_label = patch_evidence_label
 
     def diagnose(self, prompt_a: str, prompt_b: str, agg_a: dict, agg_b: dict,
                  cases: list[PairedCase], n_batches: int = 2,
@@ -512,7 +516,7 @@ class ContrastiveOptimizer:
             prompt = build_patch_prompt(
                 prompt_b,
                 "Objective: " + objective,
-                comparison="Paired base/stage1 attribution evidence:\n" + evidence,
+                comparison=self.patch_evidence_label + ":\n" + evidence,
                 protocol_mode=self.protocol_mode,
             )
             try:
@@ -520,6 +524,10 @@ class ContrastiveOptimizer:
                 proposal: PatchProposal = parse_patch_proposal(
                     data, prompt_b, self.protocol_mode
                 )
+                if self.patch_render_mode:
+                    proposal = parse_patch_proposal(
+                        proposal.to_dict(), prompt_b, self.patch_render_mode
+                    )
             except ProtocolPatchError:
                 continue
             out.append({

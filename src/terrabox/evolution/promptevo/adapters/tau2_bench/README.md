@@ -225,6 +225,7 @@ Stage1 与 Stage2 的同任务轨迹，只提出小幅 protocol patch 来修复 
   the agent and user simulator through the OpenAI-compatible API, uses the same
   four-domain/four-trial/100-step setup, dynamic chunks, and no local vLLM
   containers. Credentials stay in the child environment and out of metadata.
+- `deepseek_agent4` is the DeepSeek external-agent twin (`agent_provider="deepseek"`, `user_provider="deepseek"`, `api_workers=2`, `run_concurrency=2`, `chunk_size=4`, zero GPU), sharing `remote_llm_deepseek.lock` for cross-process pacing.
   `stable4` uses dynamic chunk scheduling: GPU/port pairs are reusable lanes,
   tasks are split into small `task_ids` chunks, and early-finished lanes pull
   more work from the remaining queue. Chunk outputs are merged back into the
@@ -271,6 +272,42 @@ visible in `rejudge_summary.json` instead of stopping the complete stage chain.
 
 The selected rollout profile remains fixed across all three stages. Stage
 containers are always released in a `finally` block.
+
+## 无 GPU 组件消融
+
+API-Bank 的工具搜索测试只有 26 个固定测试任务，单个任务正确与否会让
+准确率跳变约 3.85 个百分点，因此它只适合做协议和缓存检查，不能单独支撑
+组件贡献结论。组件消融应使用 tau2-bench 的四领域外部 LongCat 设置，并按
+任务配对统计。统一比较入口新增以下方法名：
+
+- `promptevo_full` 使用条件类型化补丁、配对归因和接受门；
+- `promptevo_unpaired` 只将 Stage2 归因改为单版本诊断；
+- `promptevo_rewrite` 将 Stage2 候选改为整段提示词改写；
+- `promptevo_no_gate` 取消 Stage2 的配对回归门；
+- `promptevo_legacy_render` 保留条件补丁提案但使用旧式文本渲染。
+
+这些变体共享同一个 Base、Stage1 候选、训练/开发任务划分和候选数，单独
+运行 Stage2。测试阶段使用相同的官方 test 任务，默认建议外部 LongCat、
+`CUDA_VISIBLE_DEVICES=''`，并通过 `--evaluation-trials 1` 先获得每个任务的
+独立配对样本。`component_ablation_analysis.json` 按任务汇总最终 reward，
+报告修复、退化、持平、域内均值差和按域分层 bootstrap 区间。若论文需要
+更低的随机性，再在同一冻结 prompt 上把 `--evaluation-trials` 提高到 4，
+不能改变 test 任务或根据 test 结果重新选 prompt。
+
+示例命令如下，全部方法只使用外部 API，不启动本地 vLLM。
+
+```bash
+CUDA_VISIBLE_DEVICES='' PYTHONPATH=src \
+python -m terrabox.evolution.promptevo.adapters.tau2_bench.comparison \
+  --group tau2_component_ablation_longcat_YYYYMMDD \
+  --methods base promptevo_full promptevo_unpaired promptevo_rewrite \
+            promptevo_no_gate promptevo_legacy_render \
+  --provider longcat --profile longcat_agent4 \
+  --evaluation-trials 1 --promptevo-candidates 3
+```
+
+`base` 和五项变体的 test 结果以及配对摘要必须完整后，才能写入论文的
+消融表。旧的 tau2 结果只有部分 Base 领域汇总，不能与这组结果混合。
 
 Example paper-comparable full chain:
 

@@ -172,6 +172,7 @@ def finish_run(status: str, *, final_response: str = "", error_message: str | No
         metadata_update=metadata_update,
     )
     emit_event("run_metrics", status=status, metrics=get_runtime().metrics())
+    # emit_event adds the current run_id to every event.
     emit_event("done", session_id=ctx.session_id, status=status)
     _LAST_EVENTS.set(list(ctx.pending_events))
     close_context()

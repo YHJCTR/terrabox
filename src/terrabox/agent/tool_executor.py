@@ -15,6 +15,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 # Bounded thread pool for running async tool handlers synchronously.
 # Prevents unbounded daemon thread creation under concurrent load.
@@ -115,6 +116,18 @@ def _timeout_for_tool(slug: str, config: Any | None = None) -> int:
     specific = os.environ.get(_tool_timeout_env_name(slug))
     if specific:
         return int(specific)
+    # Multimodal VLM calls include Docker cold-start/model loading.  The
+    # regular 120s tool budget expires while vLLM is still loading a 17GB
+    # checkpoint, while the image inference itself can also take several
+    # minutes. Keep a separate budget for this tool so its cold start and HTTP
+    # request can complete; a generic tool override must not accidentally
+    # shorten this dedicated budget. The per-slug override above remains the
+    # highest-priority setting for operators who need a custom value.
+    if slug == "geo_perception.vlm_analyze":
+        try:
+            return max(5, int(os.environ.get("TERRABOX_VLM_TOOL_TIMEOUT_SECONDS", "1800")))
+        except ValueError:
+            return 1800
     generic = os.environ.get("TERRABOX_TOOL_TIMEOUT_SECONDS")
     if generic:
         return int(generic)
@@ -223,7 +236,9 @@ def _managed_artifact_dir() -> str | None:
         or os.environ.get("TERRABOX_TOKEN_ARTIFACT_DIR", "").strip()
     )
     if not value:
-        return None
+        # Tool outputs must never fall back to the process working directory.
+        # Keep ordinary interactive runs inside the repository's ignored area.
+        value = os.path.join(_repo_tmp_dir(), "artifacts")
     return value if os.path.isabs(value) else os.path.abspath(value)
 
 
@@ -253,11 +268,29 @@ def _artifact_index_file_lock(path: str):
 def _is_url_or_placeholder(value: str) -> bool:
     lowered = value.lower()
     return (
-        "://" in value
+        ("://" in value and not lowered.startswith("file://"))
         or lowered.startswith(("s3://", "gs://"))
         or value.startswith("<")
         or value in {"", "none", "null"}
     )
+
+
+def _normalize_local_input_path(value: str) -> str:
+    """Normalize local file references without changing remote URLs."""
+    if value.lower().startswith("file://"):
+        parsed = urlsplit(value)
+        if parsed.netloc not in {"", "localhost"}:
+            return value
+        return unquote(parsed.path)
+    if os.path.exists(value):
+        return value
+    path, separator, suffix = value.partition("?")
+    if separator:
+        value = path
+    path, separator, suffix = value.partition("#")
+    if separator:
+        value = path
+    return value
 
 
 def _safe_relative_path(value: str) -> str:
@@ -385,6 +418,8 @@ def _redirect_output_path(slug: str, key: str, value: str) -> tuple[str, dict[st
     if not artifact_dir or not value or _is_url_or_placeholder(value):
         return value, None
 
+    value = _normalize_local_input_path(value)
+
     if os.path.isabs(value):
         allowed_roots = (artifact_dir, _repo_tmp_dir())
         if any(_is_under_dir(value, root) for root in allowed_roots):
@@ -449,12 +484,23 @@ def _task_data_candidates(value: str) -> list[tuple[str, str]]:
 
     data_files = _load_task_data_files()
     basename = os.path.basename(normalized)
+    exact_basename_matches = []
     for path in data_files:
         path_norm = os.path.normpath(path)
         if os.path.basename(path_norm) == basename:
             candidates.append((path_norm, "task_data_file_resolution"))
+            exact_basename_matches.append(path_norm)
         elif path_norm.endswith(normalized.lstrip(os.sep)):
             candidates.append((path_norm, "task_data_file_resolution"))
+
+    if not exact_basename_matches and basename:
+        casefold_matches = [
+            os.path.normpath(path)
+            for path in data_files
+            if os.path.basename(os.path.normpath(path)).casefold() == basename.casefold()
+        ]
+        if len(casefold_matches) == 1:
+            candidates.append((casefold_matches[0], "task_data_file_casefold_resolution"))
 
     data_dir = os.environ.get("TERRABOX_TASK_DATA_DIR", "").strip()
     if data_dir:
@@ -475,9 +521,28 @@ def _task_data_candidates(value: str) -> list[tuple[str, str]]:
 
 
 def _resolve_task_data_path(slug: str, key: str, value: str) -> tuple[str, dict[str, Any] | None]:
-    if not value or _is_url_or_placeholder(value) or os.path.exists(value):
+    if not value or _is_url_or_placeholder(value):
         return value, None
-    for candidate, kind in _task_data_candidates(value):
+
+    normalized = _normalize_local_input_path(value)
+    if normalized != value and os.path.exists(normalized):
+        _record_artifact_alias(
+            requested=value,
+            resolved=normalized,
+            key=key,
+            source="local_path_normalization",
+            slug=slug,
+        )
+        return normalized, {
+            "param": key,
+            "requested": value,
+            "resolved": normalized,
+            "kind": "local_path_normalization",
+        }
+    if os.path.exists(normalized):
+        return normalized, None
+
+    for candidate, kind in _task_data_candidates(normalized):
         if os.path.exists(candidate):
             _record_artifact_alias(
                 requested=value,

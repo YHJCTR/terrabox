@@ -13,6 +13,7 @@ def test_cold_tool_server_wrapper_handles_child_exception(tmp_path):
     profile = pipeline.StableToolBenchPipelineProfile(agent_provider="longcat")
     process = Mock()
     process.poll.return_value = None
+    (tmp_path / "config.yml").write_text("api_key: test-secret\n", encoding="utf-8")
     with (
         patch.object(pipeline, "TOOL_SERVER_LOG_DIR", tmp_path),
         patch.object(pipeline, "_tool_server_runtime_config", return_value=tmp_path / "config.yml"),
@@ -25,6 +26,7 @@ def test_cold_tool_server_wrapper_handles_child_exception(tmp_path):
     compile(wrapper, "tool_server_wrapper", "exec")
     fake_main = types.SimpleNamespace(
         fake_response_function_chat=Mock(side_effect=TypeError("test-secret")),
+        OpenAI=Mock(),
         json=json, app=object(), CONFIG={"port": 8081},
         uvicorn=types.SimpleNamespace(run=Mock()),
     )

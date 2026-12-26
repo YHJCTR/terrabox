@@ -8,19 +8,27 @@ pipeline modules.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from openai import OpenAI
 
-from terrabox.agent.llm_provider import pace_remote_llm_request
+from terrabox.agent.llm_provider import (
+    RemoteTokenBudgetExceeded,
+    is_retryable_remote_error,
+    pace_remote_llm_request,
+    remote_llm_timeout_seconds,
+    reserve_longcat_tokens,
+)
 
 from .core import (
     DEFAULT_STABLE_TOOLBENCH_ROOT,
@@ -142,8 +150,9 @@ def _install_stable_import_compat() -> None:
     try:
         chatgpt_model = importlib.import_module("toolbench.inference.LLM.chatgpt_model")
         sys.modules.setdefault("toolbench.inference.LLM.chatgpt_function_model", chatgpt_model)
-        if os.getenv("TERRABOX_TOOLBENCH_REQUEST_PROFILE", "").strip().lower() == "longcat":
-            def _longcat_chat_completion_request(
+        req_profile = os.getenv("TERRABOX_TOOLBENCH_REQUEST_PROFILE", "").strip().lower()
+        if req_profile in {"longcat", "deepseek"}:
+            def _remote_chat_completion_request(
                 key,
                 base_url,
                 messages,
@@ -155,13 +164,14 @@ def _install_stable_import_compat() -> None:
                 process_id=0,
                 **args,
             ):
+                marker = os.getenv("TERRABOX_TOOLBENCH_PROVIDER_FAILURE")
+                if marker and Path(marker).exists():
+                    raise RuntimeError("ToolBench provider failure already recorded")
                 use_messages = [
-                    message
+                    {key: value for key, value in message.items() if key != "function_call"}
                     for message in messages
                     if not ("valid" in message and message.get("valid") is False)
                 ]
-                for message in use_messages:
-                    message.pop("function_call", None)
                 payload = {
                     "model": model,
                     "temperature": 0,
@@ -169,31 +179,91 @@ def _install_stable_import_compat() -> None:
                     "max_tokens": int(os.getenv("TERRABOX_TOOLBENCH_LONGCAT_MAX_TOKENS", "1024")),
                     "frequency_penalty": 0,
                     "presence_penalty": 0,
-                    "extra_body": {"thinking": {"type": "disabled"}},
                     **args,
                 }
+                if req_profile == "longcat" or (req_profile == "deepseek" and str(model).startswith("deepseek-v4-")):
+                    payload["extra_body"] = {"thinking": {"type": "disabled"}}
                 if stop is not None:
                     payload["stop"] = stop
+                short_to_orig: dict[str, str] = {}
+                orig_to_short: dict[str, str] = {}
                 if tools is not None:
-                    payload["tools"] = tools
+                    safe_tools = []
+                    for t in tools:
+                        if isinstance(t, dict) and isinstance(t.get("function"), dict):
+                            fn = dict(t["function"])
+                            fn_name = str(fn.get("name") or "")
+                            if len(fn_name) > 128:
+                                short_name = fn_name[:120] + "_" + hashlib.md5(fn_name.encode("utf-8")).hexdigest()[:7]
+                                short_to_orig[short_name] = fn_name
+                                orig_to_short[fn_name] = short_name
+                                fn["name"] = short_name
+                            params = fn.get("parameters")
+                            if isinstance(params, dict):
+                                params = dict(params)
+                                props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+                                if isinstance(params.get("required"), list):
+                                    seen_req: set[str] = set()
+                                    clean_req: list[str] = []
+                                    for r in params["required"]:
+                                        rs = str(r)
+                                        if rs and rs not in seen_req and (not props or rs in props):
+                                            seen_req.add(rs)
+                                            clean_req.append(rs)
+                                    params["required"] = clean_req
+                                fn["parameters"] = params
+                            t = {**t, "function": fn}
+                        safe_tools.append(t)
+                    payload["tools"] = safe_tools
+                    if orig_to_short:
+                        safe_msgs = []
+                        for m in payload["messages"]:
+                            if isinstance(m, dict):
+                                nm = dict(m)
+                                if nm.get("name") in orig_to_short:
+                                    nm["name"] = orig_to_short[nm["name"]]
+                                if isinstance(nm.get("tool_calls"), list):
+                                    new_tcs = []
+                                    for tc in nm["tool_calls"]:
+                                        if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and tc["function"].get("name") in orig_to_short:
+                                            tc = {**tc, "function": {**tc["function"], "name": orig_to_short[tc["function"]["name"]]}}
+                                        new_tcs.append(tc)
+                                    nm["tool_calls"] = new_tcs
+                                safe_msgs.append(nm)
+                            else:
+                                safe_msgs.append(m)
+                        payload["messages"] = safe_msgs
                 if tool_choice is not None:
                     payload["tool_choice"] = tool_choice
+                settle = reserve_longcat_tokens(payload, "toolbench_actor") if req_profile == "longcat" else (lambda _u: None)
                 pace_remote_llm_request(
-                    "longcat",
+                    req_profile,
                     workload=os.getenv("TERRABOX_REMOTE_LLM_WORKLOAD"),
                 )
-                client = OpenAI(base_url=base_url, api_key=key)
+                client = OpenAI(base_url=base_url, api_key=key, max_retries=0,
+                                timeout=remote_llm_timeout_seconds())
                 response = client.chat.completions.create(**payload)
-                return response.model_dump()
+                data = response.model_dump()
+                if short_to_orig:
+                    for ch in data.get("choices") or []:
+                        msg = ch.get("message") if isinstance(ch, dict) else None
+                        if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+                            for tc in msg["tool_calls"]:
+                                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                                    n = tc["function"].get("name")
+                                    if n in short_to_orig:
+                                        tc["function"]["name"] = short_to_orig[n]
+                settle(data.get("usage"))
+                return data
 
-            def _longcat_parse(self, tools, process_id, key_pos=None, **args):
+            def _remote_parse(self, tools, process_id, key_pos=None, **args):
                 """StableToolBench's ChatGPT parser without upstream pdb breakpoints."""
                 response: dict[str, Any] | None = None
                 for attempt in range(self.TRY_TIME):
                     if attempt:
                         time.sleep(min(15, 2 ** attempt))
                     try:
-                        response = _longcat_chat_completion_request(
+                        response = _remote_chat_completion_request(
                             self.openai_key,
                             self.base_url,
                             self.conversation_history,
@@ -209,15 +279,23 @@ def _install_stable_import_compat() -> None:
                             print(f"[process({process_id})] total tokens: {total_tokens}")
                         return message, 0, total_tokens
                     except Exception as exc:
+                        if isinstance(exc, RemoteTokenBudgetExceeded) or not is_retryable_remote_error(exc):
+                            marker = os.getenv("TERRABOX_TOOLBENCH_PROVIDER_FAILURE")
+                            if marker and not Path(marker).exists():
+                                Path(marker).write_text(type(exc).__name__, encoding="utf-8")
+                            raise
                         print(
-                            f"[process({process_id})] LongCat completion/parse failed "
+                            f"[process({process_id})] {req_profile} completion/parse failed "
                             f"({attempt + 1}/{self.TRY_TIME}): {exc!r}",
                             flush=True,
                         )
-                return {"role": "assistant", "content": str(response)}, -1, 0
+                marker = os.getenv("TERRABOX_TOOLBENCH_PROVIDER_FAILURE")
+                if marker:
+                    Path(marker).write_text(f"{req_profile.capitalize()}RetryExhausted", encoding="utf-8")
+                raise RuntimeError(f"{req_profile} request retry budget exhausted")
 
-            chatgpt_model.chat_completion_request = _longcat_chat_completion_request
-            chatgpt_model.ChatGPTFunction.parse = _longcat_parse
+            chatgpt_model.chat_completion_request = _remote_chat_completion_request
+            chatgpt_model.ChatGPTFunction.parse = _remote_parse
     except Exception:
         pass
 
@@ -509,6 +587,11 @@ class StableToolBenchRolloutRunner:
         env["VLLM_API_BASE"] = cfg.vllm_api_base
         env["SERVICE_URL"] = cfg.service_url
         env.setdefault("no_proxy", "localhost,127.0.0.1")
+        marker = env.get("TERRABOX_TOOLBENCH_PROVIDER_FAILURE")
+        if marker and Path(marker).is_file():
+            raise RuntimeError(f"ToolBench provider failure recorded in {marker}")
+        answers_dir = Path(output_answer_file)
+        existing_answers = set(answers_dir.glob("*.json")) if marker else set()
         log_path = os.path.join(exp_dir, f"{cfg.group}.log")
         with open(log_path, "a", encoding="utf-8") as log:
             proc = subprocess.run(
@@ -519,6 +602,14 @@ class StableToolBenchRolloutRunner:
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
+        if marker and Path(marker).is_file():
+            new_answers = set(answers_dir.glob("*.json")) - existing_answers
+            if new_answers:
+                quarantine = Path(exp_dir, "provider_failed_answers", cfg.group, uuid.uuid4().hex)
+                quarantine.mkdir(parents=True)
+                for path in new_answers:
+                    path.replace(quarantine / path.name)
+            raise RuntimeError(f"ToolBench provider failure recorded in {marker}")
         if check and proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd)
         return exp_dir

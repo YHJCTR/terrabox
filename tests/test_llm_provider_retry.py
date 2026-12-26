@@ -1,15 +1,47 @@
 import json
+import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 from pathlib import Path
 
 from terrabox.agent.llm_provider import (
     ProviderSpec,
     RemoteChatClient,
+    RemoteTokenBudgetExceeded,
+    reserve_longcat_tokens,
     _remote_llm_next_workload,
     pace_remote_llm_request,
     is_retryable_remote_error,
     is_retryable_remote_error_text,
 )
+
+
+def test_token_ledger_serializes_concurrent_requests(tmp_path, monkeypatch):
+    database = tmp_path / "usage.sqlite"
+    lock_path = tmp_path / "usage.lock"
+    monkeypatch.setenv("TERRABOX_LONGCAT_TOKEN_LEDGER", str(database))
+    monkeypatch.setenv("TERRABOX_LONGCAT_TOKEN_LIMIT", "2000")
+    monkeypatch.setenv("TERRABOX_LONGCAT_TOKEN_LOCK", str(lock_path))
+
+    def reserve(_):
+        try:
+            settle = reserve_longcat_tokens(
+                {"messages": [{"role": "user", "content": "offline"}], "max_tokens": 128},
+                "test",
+            )
+        except RemoteTokenBudgetExceeded:
+            return False
+        settle({"total_tokens": 220})
+        return True
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        accepted = sum(pool.map(reserve, range(32)))
+    with sqlite3.connect(database) as connection:
+        count, total = connection.execute("SELECT COUNT(*), SUM(tokens) FROM charges").fetchone()
+    assert count == accepted
+    assert 0 < accepted < 32
+    assert total <= 2000
 
 
 def test_remote_payment_and_quota_errors_are_not_retryable():
@@ -31,6 +63,10 @@ def test_remote_payment_and_quota_errors_are_not_retryable():
 def test_remote_transient_errors_remain_retryable():
     assert is_retryable_remote_error_text("rate limit: too many requests")
     assert is_retryable_remote_error_text("gateway timeout 504")
+    assert is_retryable_remote_error_text("Provider response omitted choices: empty or missing choices")
+    assert not is_retryable_remote_error_text(
+        'Provider response omitted choices: {"message": "insufficient_quota"}'
+    )
 
     exc = urllib.error.HTTPError(
         url="https://api.longcat.chat/openai/chat/completions",
@@ -40,6 +76,41 @@ def test_remote_transient_errors_remain_retryable():
         fp=None,
     )
     assert is_retryable_remote_error(exc)
+
+
+def test_remote_client_retries_openai_compatible_response_without_choices(monkeypatch):
+    responses = [b'{"error": {"message": "temporary upstream response"}}',
+                 b'{"choices": [{"message": {"content": "ok"}}]}']
+    calls = []
+
+    class Response:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return self.body
+
+    def fake_urlopen(_request, timeout):
+        del timeout
+        calls.append(True)
+        return Response(responses.pop(0))
+
+    monkeypatch.setattr("terrabox.agent.llm_provider.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("terrabox.agent.llm_provider._pace_remote_llm_request", lambda _provider: None)
+    monkeypatch.setattr("terrabox.agent.llm_provider.remote_llm_max_retries", lambda: 1)
+    monkeypatch.setattr("terrabox.agent.llm_provider.time.sleep", lambda _seconds: None)
+    client = RemoteChatClient(
+        ProviderSpec("test", is_local=False, base_url="https://example.test", api_key="test", model="test")
+    )
+
+    assert client.call("hello") == "ok"
+    assert len(calls) == 2
 
 
 def test_longcat_per_request_thinking_override(monkeypatch):

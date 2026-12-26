@@ -211,6 +211,8 @@ PYTHONPATH=src python -m terrabox.evolution.agent_rl.runner write-oea-eval-comma
 
 生成的 `configs/run_oea_eval.sh` 固定使用 `standard` 模式、OEA test、真实工具、`--resume`、GPU/nogpu 两段 lane，并显式打开 `--no-skip-osm/bing/vlm/changeos`。本地 Qwen2.5-3B watcher 默认把 vLLM 服务 context、runner context 和 completion budget 对齐到 24576/24576/4096；runner 不会为了凑输出预算静默截断历史，context overflow 会作为失败结果记录。默认会复用健康且 model/context/GPU utilization 匹配的 agent LLM 容器，只有需要强制重建时再设置 `TERRABOX_AGENT_LLM_CLEAN_START=1`。本地 merged checkpoint 评测默认 `gpu-workers=1`、`nogpu-workers=1`，避免多个 worker 共享同一个本地 agent LLM 容器时把一次容器/端口级基础设施故障扩散成大量 task-level `exception` 结果；外部 API 模型可按 OEA watcher 规范单独提高 no-GPU lane 并发。watcher 每条 lane 结束后要求 `run_status.json` 为 `complete` 且 `invocation_complete=true` 才继续，runner 非零退出或状态缺失/不完整都会停止队列。完成后再用 `rollout_report` / `rollout_metrics` 和 answer judge 生成正式 OEA 主表；训练 reward、离线 action eval 和中止轨迹不能替代完整 OEA 指标。
 
+答案 judge 统一使用 DeepSeek：`scripts/judge_answers.py --provider deepseek`。所有 Base、SFT、GRPO、RLOO、REINFORCE++、ExperienceEvo 和后续 artifact-credit RL 均沿用同一 provider、prompt、task file 与缓存/续跑规则；历史 LongCat/local judge 只作诊断。
+
 ## 当前边界
 
 - veRL 不重写：保留已经跑通到 checkpoint 的 `experience_evo_rl` online veRL 路径，只把通用 reward、trace 和压缩逻辑抽到公共层。

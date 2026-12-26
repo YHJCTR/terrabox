@@ -872,21 +872,13 @@ def run_single_task(
 ) -> dict:
     """Run a single task through the agent, return result dict with complete conversation history."""
     from terrabox.agent.eval_modes import EvalModeContext, get_eval_mode_runner
+    from terrabox.agent.eval_modes.common import render_task_question
 
     tracer.reset()
 
-    question = task["question"]
     images = task.get("images", [])
-    if images:
-        question += f"\n\n[Image files: {', '.join(images)}]"
-
-    # Inject data_files info if present (EarthBench tasks)
     data_files = task.get("data_files", [])
-    if data_files:
-        question += f"\n\n[Data files available in: {task.get('data_dir', '')}]\n"
-        question += f"[Files: {', '.join(Path(f).name for f in data_files[:20])}]"
-        if len(data_files) > 20:
-            question += f" ... and {len(data_files) - 20} more"
+    question = render_task_question(task["question"], images, task.get("data_files", []), task.get("data_dir", ""))
 
     # Inject evolution prompt if provided
     if evolution_prompt:
@@ -1175,6 +1167,24 @@ def _configure_rollout_contract(args) -> dict[str, Any]:
         os.environ.pop("TERRABOX_SFT_SYSTEM_PROMPT_FILE", None)
         prompt_path = None
 
+    system_prompt_file = str(
+        getattr(args, "system_prompt_file", "")
+        or os.environ.get("TERRABOX_REACT_SYSTEM_PROMPT_FILE", "")
+    ).strip()
+    if system_prompt_file:
+        system_prompt_path = Path(system_prompt_file).expanduser().resolve()
+        if not system_prompt_path.is_file():
+            raise FileNotFoundError(f"System prompt file does not exist: {system_prompt_path}")
+        if protocol == "sft-json" and prompt_path != system_prompt_path:
+            raise ValueError(
+                "For --tool-protocol sft-json, --system-prompt-file must match "
+                "--sft-system-prompt-file"
+            )
+        os.environ["TERRABOX_REACT_SYSTEM_PROMPT_FILE"] = str(system_prompt_path)
+    else:
+        os.environ.pop("TERRABOX_REACT_SYSTEM_PROMPT_FILE", None)
+        system_prompt_path = prompt_path
+
     context_raw = str(
         getattr(args, "agent_context_length", "")
         or os.environ.get("AGENT_LLM_MAX_MODEL_LEN", "")
@@ -1234,6 +1244,8 @@ def _configure_rollout_contract(args) -> dict[str, Any]:
         "contract_version": "qwen25_3b_rollout_v1",
         "tool_protocol": protocol,
         "sft_system_prompt_file": str(prompt_path) if prompt_path else "",
+        "system_prompt_file": str(system_prompt_path) if system_prompt_path else "",
+        "system_prompt_source": "file" if system_prompt_path else "runtime_default",
         "tool_catalog_source": "sft_system_prompt" if prompt_path else "runtime_task_union",
         "agent_context_length": context_length,
         "max_completion_tokens": completion_tokens,
@@ -1250,7 +1262,7 @@ def _write_rollout_manifest(
     workers: int,
 ) -> Path:
     """Persist the model/protocol/context contract beside task results."""
-    prompt_path = contract.get("sft_system_prompt_file") or ""
+    prompt_path = contract.get("system_prompt_file") or ""
     prompt_sha256 = ""
     if prompt_path:
         digest = hashlib.sha256()
@@ -1281,7 +1293,10 @@ def _write_rollout_manifest(
         "use_docker": bool(args.use_docker),
         "tool_service_scope": os.environ.get("TERRABOX_TOOL_SERVICE_SCOPE", ""),
         "allowed_tools": sorted(allowed_slugs) if allowed_slugs is not None else "all_registered",
-        "sft_system_prompt_sha256": prompt_sha256,
+        "system_prompt_sha256": prompt_sha256,
+        "sft_system_prompt_sha256": (
+            prompt_sha256 if contract.get("tool_protocol") == "sft-json" else ""
+        ),
         "relevant_environment": {
             key: os.environ.get(key, "")
             for key in (
@@ -1289,6 +1304,7 @@ def _write_rollout_manifest(
                 "TERRABOX_AGENT_LLM_MAX_TOKENS",
                 "TERRABOX_SFT_JSON_ACTIONS",
                 "TERRABOX_SFT_SYSTEM_PROMPT_FILE",
+                "TERRABOX_REACT_SYSTEM_PROMPT_FILE",
                 "AGENT_LLM_GPU_DEVICES",
                 "VLM_GPU_DEVICES",
                 "VLM_TENSOR_PARALLEL_SIZE",
@@ -2267,6 +2283,11 @@ def main():
         "--sft-system-prompt-file",
         default="",
         help="--tool-protocol sft-json 使用的训练 system prompt 文件",
+    )
+    p_rollout.add_argument(
+        "--system-prompt-file",
+        default="",
+        help="显式固定本次 rollout 的 system prompt，并在 manifest 中记录文件与 SHA-256",
     )
     p_rollout.add_argument(
         "--agent-context-length",

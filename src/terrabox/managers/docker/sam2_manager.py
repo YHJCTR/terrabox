@@ -40,6 +40,8 @@ class SAM2DockerManager(BaseServiceManager):
     GPU_DEVICES     = os.environ.get("SAM2_GPU_DEVICES", "0")
     CHECKPOINT_HOST = os.environ.get("SAM2_CHECKPOINT_HOST", "")
     CONFIG_HOST     = os.environ.get("SAM2_CONFIG_HOST", "")
+    CHECKPOINT_FILE = os.environ.get("SAM2_CHECKPOINT_FILE", "sam2.1_hiera_large.pt")
+    CONFIG_FILE     = os.environ.get("SAM2_CONFIG_FILE", "sam2.1/sam2.1_hiera_l.yaml")
     DATA_MOUNT_HOST = os.environ.get("DATA_MOUNT_HOST", "/data1")
     _lease = None
 
@@ -77,6 +79,10 @@ class SAM2DockerManager(BaseServiceManager):
             cls.CHECKPOINT_HOST = os.environ["SAM2_CHECKPOINT_HOST"]
         if os.environ.get("SAM2_CONFIG_HOST"):
             cls.CONFIG_HOST = os.environ["SAM2_CONFIG_HOST"]
+        if os.environ.get("SAM2_CHECKPOINT_FILE"):
+            cls.CHECKPOINT_FILE = os.environ["SAM2_CHECKPOINT_FILE"]
+        if os.environ.get("SAM2_CONFIG_FILE"):
+            cls.CONFIG_FILE = os.environ["SAM2_CONFIG_FILE"]
         if os.environ.get("DATA_MOUNT_HOST"):
             cls.DATA_MOUNT_HOST = os.environ["DATA_MOUNT_HOST"]
 
@@ -109,15 +115,16 @@ class SAM2DockerManager(BaseServiceManager):
             "docker", "run", "-d",
             "--name", cls.CONTAINER_NAME,
             *labels_for_lease(lease),
-            "--gpus", f"device={lease.gpu_devices}",
+            "--gpus", f'"device={lease.gpu_devices}"',
             "-p", f"{lease.port}:{lease.internal_port}",
             # Mount data directory at the same path so image paths are identical inside the container
             "-v", f"{cls.DATA_MOUNT_HOST}:{cls.DATA_MOUNT_HOST}",
             "-v", f"{cls.CHECKPOINT_HOST}:/checkpoints:ro",
             "-v", f"{cls.CONFIG_HOST}:/sam2_configs:ro",
+            "-e", "PYTHONUNBUFFERED=1",
             # Tell the server script where to find the checkpoint and config via env vars
-            "-e", "SAM2_CHECKPOINT=/checkpoints/sam2.1_hiera_large.pt",
-            "-e", "SAM2_CONFIG=/sam2_configs/sam2.1/sam2.1_hiera_l.yaml",
+            "-e", f"SAM2_CHECKPOINT=/checkpoints/{cls.CHECKPOINT_FILE}",
+            "-e", f"SAM2_CONFIG=/sam2_configs/{cls.CONFIG_FILE}",
             cls.DOCKER_IMAGE,
         ]
 
@@ -138,6 +145,8 @@ class SAM2DockerManager(BaseServiceManager):
             d = load_raw_yaml()
             if "sam2_checkpoint_host" in d: cls.CHECKPOINT_HOST = str(d["sam2_checkpoint_host"])
             if "sam2_config_host"     in d: cls.CONFIG_HOST     = str(d["sam2_config_host"])
+            if "sam2_checkpoint_file" in d: cls.CHECKPOINT_FILE = str(d["sam2_checkpoint_file"])
+            if "sam2_config_file" in d: cls.CONFIG_FILE = str(d["sam2_config_file"])
             if "sam2_gpu_devices"     in d: cls.GPU_DEVICES     = str(d["sam2_gpu_devices"])
             if "docker_data_mount_host" in d: cls.DATA_MOUNT_HOST = str(d["docker_data_mount_host"])
             if "sam2_port"            in d: cls.API_URL         = f"http://127.0.0.1:{int(d['sam2_port'])}"
@@ -151,7 +160,11 @@ class SAM2DockerManager(BaseServiceManager):
         cls._start_docker()
 
         logger.info("Waiting for SAM2 service to start...")
-        max_retries = 60    # poll every 2s, up to 120s
+        try:
+            startup_timeout = max(30, int(os.environ.get("TERRABOX_SAM2_STARTUP_TIMEOUT_SECONDS", "300")))
+        except ValueError:
+            startup_timeout = 300
+        max_retries = max(15, (startup_timeout + 1) // 2)  # poll every 2s
         for i in range(max_retries):
             if cls.is_running():
                 logger.info("SAM2 service is READY.")

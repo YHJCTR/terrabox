@@ -146,8 +146,10 @@ def test_evotool_calls_native_search_and_keeps_test_out(tmp_path):
 
 
 def test_promptevo_exports_only_train_for_optimization(tmp_path):
+    from terrabox.agent.llm_provider import ProviderSpec
     from terrabox.evolution.promptevo.adapters.api_bank import pipeline
     c = fake_comparison(tmp_path, "promptevo")
+    c.client = SimpleNamespace(spec=ProviderSpec("longcat", False, "https://example.invalid", "", "test"))
     c.args.data_dir = pipeline.DEFAULT_DATA_DIR
     c.args.api_bank_root = pipeline.DEFAULT_API_BANK_ROOT
     c.samples = {t: dict(file="example.jsonl", id=i, chat_history=[]) for i, t in enumerate(

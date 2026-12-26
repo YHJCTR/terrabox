@@ -109,7 +109,19 @@ def _last_tool_with_status(row: dict) -> tuple[str | None, str | None]:
                 else:
                     last_status = None
             except Exception:
-                last_status = None
+                lowered = str(content).lower()
+                if any(
+                    marker in lowered
+                    for marker in (
+                        "tool execution error",
+                        "tool execution timeout",
+                        "traceback",
+                        "exception:",
+                    )
+                ):
+                    last_status = "error"
+                else:
+                    last_status = None
 
     if last_name:
         return last_name, last_status

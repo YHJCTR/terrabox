@@ -212,6 +212,19 @@ def make_tools_router(config: RouterConfig) -> APIRouter:
         # Modality-neutral contract for remote-sensing inputs. Keep image aliases
         # below for existing tools and clients that still expect them.
         if saved_paths:
+            # The GUI sends the parameter name for each uploaded file in the
+            # same order as ``files``. Bind those paths to the actual tool
+            # argument (for example ``input_path`` or ``gpkg``); otherwise
+            # tools with non-image file parameters only see the generic alias.
+            file_param_names = metadata_dict.get("file_param_names") or []
+            if isinstance(file_param_names, list):
+                grouped: dict[str, list[str]] = {}
+                for param_name, saved_path in zip(file_param_names, saved_paths):
+                    if isinstance(param_name, str) and param_name:
+                        grouped.setdefault(param_name, []).append(saved_path)
+                for param_name, paths in grouped.items():
+                    inputs_dict[param_name] = paths if len(paths) > 1 else paths[0]
+
             inputs_dict["files"] = saved_paths
             inputs_dict["data_files"] = saved_paths
             inputs_dict["uploaded_files"] = saved_paths

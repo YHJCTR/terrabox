@@ -106,6 +106,19 @@ PIPELINE_PROFILES = {
         api_workers=1,
         run_concurrency=1,
     ),
+    "deepseek_agent4": Tau2PipelineProfile(
+        name="deepseek_agent4",
+        domains=DOMAINS,
+        num_trials=4,
+        max_steps=100,
+        max_tokens=4096,
+        agent_provider="deepseek",
+        user_provider="deepseek",
+        dynamic_chunks=True,
+        chunk_size=4,
+        api_workers=2,
+        run_concurrency=2,
+    ),
 }
 
 

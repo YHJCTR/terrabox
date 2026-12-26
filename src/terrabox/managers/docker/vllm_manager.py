@@ -277,7 +277,14 @@ class VLLMDockerManager(BaseServiceManager):
             # CUDA_VISIBLE_DEVICES is not stable across NVIDIA Docker runtime
             # mappings: the process can still see a full container-local device
             # set and warm up on cuda:0, colliding with the agent LLM.
-            "--gpus", f"device={lease.gpu_devices}",
+            # This Docker/NVIDIA runtime requires the complete device request
+            # to be quoted; without it, create may succeed but start fails
+            # with "cannot set both Count and DeviceIDs".
+            # Docker's NVIDIA parser requires the quoted device request even
+            # when subprocess.run receives argv directly. Without the embedded
+            # quotes, `device=2,3` is parsed as Count=3 plus DeviceIDs=[2] and
+            # `docker start` fails with "cannot set both Count and DeviceIDs".
+            "--gpus", f'"device={lease.gpu_devices}"',
             "-e", "CUDA_VISIBLE_DEVICES=0" if "," not in lease.gpu_devices else (
                 "CUDA_VISIBLE_DEVICES=" + ",".join(str(i) for i, _ in enumerate(lease.gpu_devices.split(",")))
             ),

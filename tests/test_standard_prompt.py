@@ -81,3 +81,34 @@ def test_append_tool_transparency_marks_failed_tool_result():
 
     assert "example.echo" in messages[-1].content
     assert "失败" in messages[-1].content
+
+
+def test_stream_uses_finalizer_natural_language_answer():
+    state = {
+        "messages": [
+            HumanMessage(content="Compare these images."),
+            ToolMessage(
+                content='{"status":"success","analysis":"Floodwater receded and fields became visible."}',
+                tool_call_id="call-1",
+                name="geo_perception__vlm_analyze",
+            ),
+            AIMessage(content="The flooded areas have receded, revealing agricultural fields."),
+        ]
+    }
+
+    answer = standard._assistant_final_answer(state)
+    assert answer == "The flooded areas have receded, revealing agricultural fields."
+    assert standard._human_readable_answer(answer) == answer
+
+
+def test_stream_does_not_treat_tool_call_as_final_answer():
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call-1", "name": "geo_perception__vlm_analyze", "args": {}}],
+            )
+        ]
+    }
+
+    assert standard._assistant_final_answer(state) == ""

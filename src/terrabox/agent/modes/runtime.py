@@ -52,6 +52,9 @@ def finalize_stream_result(record, final_state: dict | None, db, io, *, metadata
         record.updated_at = datetime.utcnow()
         db.commit()
         final = final_state["messages"][-1].content if final_state["messages"] else ""
+        if isinstance(final, dict):
+            final = final.get("answer") or final.get("ans") or final.get("output") or ""
+        final = str(final)
         io.info(f"[FINAL]    {final!r}")
         maybe_writeback_user_memory(final_state["messages"], db, io)
         finish_run("completed", final_response=final, metadata_update=metadata_update)

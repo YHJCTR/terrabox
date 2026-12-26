@@ -217,7 +217,10 @@ Answer the user's request using the user's inputs, the current conversation, and
 - If a tool returns an error, treat the error message as evidence. Retry only when changing the inputs or approach is justified by the conversation and tool schema.
 - Avoid repeating the same tool call with the same arguments after it has failed.
 - Only give a final answer after the required tool observations exist; do not short-circuit to an answer that a tool should have produced.
-- When enough evidence is available, provide a clear final answer grounded in that evidence."""
+- When enough evidence is available, provide a clear final answer grounded in that evidence.
+- After the final tool call, answer the user in concise natural language. Do not expose
+  JSON envelopes, the terminate protocol, full tool tables, or duplicate tool traces.
+  Include only the result needed by the user's question and the key units/values."""
 
 
 def prepare_history(

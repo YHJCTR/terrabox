@@ -1,5 +1,7 @@
 # ToolBench adapter
 
+2026-12-08 的无 GPU 正式队列在六个组内固定 30/24/48 条 evolution/dev/test，使用 `paper-split-chain --agent-provider longcat --provider longcat --gpus "" --split-limits 5 4 8 --gepa-metric-budget 84 --semantic-judge` 运行 Base、GEPA 和 PromptEvo。最终摘要分别记录结构成功率，以及 LongCat 对模拟工具轨迹的任务完成度。
+
 Static instruction slot:
 
 - ToolBench prompts are usually assembled by its inference pipeline and method

@@ -20,6 +20,8 @@ from terrabox.evolution.promptevo.contrastive_optimizer import ContrastiveOptimi
 from terrabox.evolution.promptevo.contrastive_sampler import default_render
 from terrabox.evolution.promptevo.loop import ContrastiveUpdater, _paired_effect_summary
 from terrabox.evolution.promptevo.optimizer import PromptOptimizer
+from terrabox.evolution.promptevo.protocol_patch import parse_patch_proposal
+from terrabox.evolution.promptevo.schemas import Attribution
 
 from .files import DEFAULT_API_BANK_EXPERIMENTS_DIR
 from .runner import APIBankRolloutRunner
@@ -30,6 +32,7 @@ from .traces import APIBankTrajectorySource
 
 DEFAULT_API_BANK_ROOT = "/data1/yuhongjie2/DAMO-ConvAI-api-bank/api-bank"
 DEFAULT_DATA_DIR = DEFAULT_API_BANK_ROOT + "/lv1-lv2-samples/level-1-given-desc"
+ABLATIONS = ("unpaired", "rewrite", "no_gate", "legacy_render")
 
 
 def _profile_guidance(profile: str, protocol_mode: str = "legacy") -> str:
@@ -178,6 +181,7 @@ def _load_stage1_candidate_cache(
     *,
     version: str,
     optimizer_version: str,
+    proposal_format: str = "patch",
 ) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -188,7 +192,7 @@ def _load_stage1_candidate_cache(
     if (
         data.get("version") != version
         or data.get("optimizer_version") != optimizer_version
-        or data.get("proposal_format") != "patch"
+        or data.get("proposal_format") != proposal_format
     ):
         return []
     proposals = data.get("proposals")
@@ -203,13 +207,14 @@ def _write_stage1_candidate_cache(
     version: str,
     optimizer_version: str,
     proposals: list[dict[str, Any]],
+    proposal_format: str = "patch",
 ) -> None:
     _write_json(
         path,
         {
             "version": version,
             "optimizer_version": optimizer_version,
-            "proposal_format": "patch",
+            "proposal_format": proposal_format,
             "proposals": proposals,
         },
     )
@@ -308,9 +313,11 @@ def _stage1(
     base_dev = metrics.aggregate(getattr(args, "comparison_dev_base", None) or base_experiment, dev_ids)
     trace_text = _sample_stage1_trace_text(source, base_experiment)
     protocol_mode = getattr(args, "protocol_mode", "legacy")
+    ablation = getattr(args, "ablation", "")
+    proposal_format = "prompt" if ablation == "rewrite" else "patch"
     profile_guidance = _profile_guidance(getattr(args, "task_profile", "generic"), protocol_mode)
     optimizer = PromptOptimizer(
-        llm_client=make_llm_client(args.provider),
+        llm_client=getattr(args, "optimizer_client", None) or make_llm_client(args.provider),
         max_growth_ratio=1.8,
         meta_prompt_version=args.optimizer_version,
         protocol_mode=protocol_mode,
@@ -320,29 +327,40 @@ def _stage1(
         candidate_cache_path,
         version=stage1_version,
         optimizer_version=args.optimizer_version,
+        proposal_format=proposal_format,
     )
-    while len(proposals) < args.stage1_candidates:
-        proposal = optimizer.propose_protocol_patches(
-            base_prompt,
-            trace_text,
-            max_tokens=args.optimizer_max_tokens,
-            metric_block=json.dumps(base_metrics, ensure_ascii=False, indent=2),
-            comparison=(
-                "Stage1: use only base rollout observations and aggregate metrics.\n"
-                + profile_guidance
-            ),
-        )
-        if proposal is None:
-            break
-        proposals.append(proposal.to_dict())
+    attempts = 0 if getattr(args, "reuse_stage1_candidates", False) else args.stage1_candidates - len(proposals)
+    for _ in range(attempts):
+        metric_block = json.dumps(base_metrics, ensure_ascii=False, indent=2)
+        if proposal_format == "prompt":
+            rewrite = optimizer.propose(
+                base_prompt, f"{profile_guidance}\n{trace_text}",
+                max_tokens=args.optimizer_max_tokens, metric_block=metric_block,
+            )
+            if rewrite is None or not rewrite.restrained:
+                continue
+            proposals.append(dict(compiled_prompt=rewrite.revised_prompt, rationale=rewrite.rationale))
+        else:
+            proposal = optimizer.propose_protocol_patches(
+                base_prompt, trace_text, max_tokens=args.optimizer_max_tokens, metric_block=metric_block,
+                comparison="Stage1: use only base rollout observations and aggregate metrics.\n" + profile_guidance,
+            )
+            if proposal is None:
+                if not hasattr(args, "comparison_dev_ids"):
+                    break
+                continue
+            proposals.append(proposal.to_dict())
         _write_stage1_candidate_cache(
             candidate_cache_path,
             version=stage1_version,
             optimizer_version=args.optimizer_version,
             proposals=proposals,
+            proposal_format=proposal_format,
         )
     candidates: list[dict[str, Any]] = []
     for index, proposal in enumerate(proposals[: args.stage1_candidates]):
+        if ablation == "legacy_render":
+            proposal = parse_patch_proposal(proposal, base_prompt, "legacy").to_dict()
         candidate_experiment = _stage_experiment(args.group, f"validation/stage1_candidate_{index}")
         runner.run(str(proposal["compiled_prompt"]), dev_ids, candidate_experiment)
         candidate_metrics = metrics.aggregate(candidate_experiment, dev_ids)
@@ -363,9 +381,16 @@ def _stage1(
             "proposal": proposal,
         })
     if not candidates:
-        raise RuntimeError("Stage1 未得到可通过 typed protocol-patch 契约的候选，停止而不静默退化。")
+        if not hasattr(args, "comparison_dev_ids"):
+            raise RuntimeError("Stage1 未得到可通过 typed protocol-patch 契约的候选。")
+        reason = "No valid Stage1 candidate; retained the base protocol."
+        prompt_path = store.save(stage1_version, base_prompt, {"accepted": False, "rationale": reason})
+        record = dict(version=stage1_version, prompt_path=prompt_path, accepted=False,
+                      base_dev=base_dev, candidates=[], reason=reason)
+        _write_json(record_path, record)
+        return record
 
-    if protocol_mode == "conditional":
+    if protocol_mode == "conditional" and ablation != "no_gate":
         baseline_tasks = metrics.per_task(
             getattr(args, "comparison_dev_base", None) or base_experiment
         )
@@ -385,7 +410,7 @@ def _stage1(
     else:
         eligible = candidates
     best = max(eligible or candidates, key=lambda item: item["score"])
-    accepted = bool(eligible) and (
+    accepted = ablation == "no_gate" or bool(eligible) and (
         best["metrics"].get("success_rate", 0) >= base_dev.get("success_rate", 0)
         if protocol_mode == "conditional" else _score(best["metrics"]) >= _score(base_dev)
     )
@@ -398,7 +423,7 @@ def _stage1(
         selected_patches = []
         rationale = "All Stage1 candidates were below the fixed real-rollout dev score; retained the base protocol."
     prompt_path = store.save(stage1_version, selected_prompt, {
-        "proposal_format": "patch",
+        "proposal_format": proposal_format,
         "accepted": accepted,
         "selected_candidate": best["index"],
         "selected_patches": selected_patches,
@@ -439,14 +464,46 @@ def _stage2(
     dev_ids = getattr(args, "comparison_dev_ids", None) or _validation_task_ids(metrics, base_experiment, args.validation_tasks)
     patch_composition = getattr(args, "patch_composition", "whole")
     protocol_mode = getattr(args, "protocol_mode", "legacy")
+    ablation = getattr(args, "ablation", "")
+    proposal_format = "prompt" if ablation == "rewrite" else "patch"
+    optimizer_client = getattr(args, "optimizer_client", None) or make_llm_client(args.provider)
+
+    def diagnose_single_version(prompt, aggregate, objective, max_tokens):
+        traces = list(source.traces(stage1_experiment))
+        ordered = sorted(traces, key=lambda trace: trace.success)[:8]
+        attributions = []
+        for start in range(0, max(1, len(ordered)), 4):
+            examples = "\n\n".join(default_render(trace, 1800) for trace in ordered[start:start + 4])
+            reply = optimizer_client.call_json(
+                f"Objective: {objective}\nStatic instruction:\n{prompt}\n"
+                f"Current metrics: {json.dumps(aggregate, ensure_ascii=False)}\n"
+                f"Observed traces:\n{examples}\n"
+                'Return JSON with an attributions array. Use keys edit_ref (existing clause), '
+                'effect (observed problem), dims (list of affected metrics), evidence (trace behavior). '
+                'Diagnose reusable changes without including task-specific details.',
+                system="Diagnose failures from the current agent version and its observed traces.",
+                max_tokens=max_tokens,
+            )
+            for item in (reply or {}).get("attributions", []):
+                if isinstance(item, dict):
+                    attributions.append(Attribution(
+                        edit_ref=str(item.get("edit_ref", "")), effect=str(item.get("effect", "")),
+                        dims=item["dims"] if isinstance(item.get("dims"), list) else [],
+                        evidence=str(item.get("evidence", "")),
+                    ))
+        return attributions
+
     updater = ContrastiveUpdater(
         store,
         source,
         metrics,
         optimizer=ContrastiveOptimizer(
-            llm=make_llm_client(args.provider),
+            llm=optimizer_client,
             meta_prompt_version=args.optimizer_version,
             protocol_mode=protocol_mode,
+            patch_render_mode="legacy" if ablation == "legacy_render" else None,
+            patch_evidence_label=("Single-version attribution evidence" if ablation == "unpaired"
+                                  else "Paired base/stage1 attribution evidence"),
         ),
         runner=_ValidationRunner(runner),
         score_fn=(
@@ -455,9 +512,10 @@ def _stage2(
             else _score
         ),
         candidate_filter=(
-            _conditional_patch_gate if protocol_mode == "conditional" else
+            None if ablation == "no_gate" else _conditional_patch_gate if protocol_mode == "conditional" else
             (_patch_search_gate if patch_composition == "atomic_pairwise" else None)
         ),
+        acceptance_fn=(lambda *_: True) if ablation == "no_gate" else None,
         protocol_mode=protocol_mode,
     )
     profile_guidance = _profile_guidance(getattr(args, "task_profile", "generic"), protocol_mode)
@@ -479,13 +537,14 @@ def _stage2(
             "encoding task-specific examples, API names, user data, or benchmark facts.\n"
             + profile_guidance
         ),
-        proposal_format="patch",
+        proposal_format=proposal_format,
         candidate_cache_path=str(group_root / "optimization" / "stage2_candidates.json"),
         patch_composition=patch_composition,
         max_patch_subset_size=2,
+        single_version_diagnosis=diagnose_single_version if ablation == "unpaired" else None,
     )
     prompt_path = store.save(stage2_version, result.revised_prompt, {
-        "proposal_format": "patch",
+        "proposal_format": proposal_format,
         "result": result.to_dict(),
         "validation_task_ids": dev_ids,
     })
@@ -554,13 +613,21 @@ def main(argv: list[str] | None = None) -> None:
     compare = sub.add_parser("compare-methods")
     compare.add_argument("--follow-full-evaluations", action="store_true",
                          help="Evaluate frozen completed methods on all examples; wait up to 72h for pending methods")
+    compare.add_argument("--held-out-only", action="store_true",
+                         help="Skip the extra evaluation over the combined train/dev/test set.")
     compare.add_argument("--group", required=True)
-    compare.add_argument("--methods", nargs="+", choices=["base", "gepa", "scope", "aho", "evotool", "promptevo"], default=["gepa", "base", "scope", "aho", "promptevo", "evotool"])
+    compare.add_argument("--provider", default="longcat", choices=["longcat", "deepseek"])
+    compare.add_argument("--methods", nargs="+",
+                         choices=["base", "gepa", "scope", "aho", "evotool", "promptevo",
+                                  *(f"promptevo_{name}" for name in ABLATIONS)],
+                         default=["gepa", "base", "scope", "aho", "promptevo", "evotool"])
     compare.add_argument("--api-bank-root", default=DEFAULT_API_BANK_ROOT)
     compare.add_argument("--data-dir", default=DEFAULT_DATA_DIR)
     compare.add_argument("--output-dir", default=DEFAULT_API_BANK_EXPERIMENTS_DIR)
     compare.add_argument("--methods-root", default="/data1/yuhongjie2/agent_methods_20260917")
     compare.add_argument("--seed", type=int, default=20260919)
+    compare.add_argument("--optimization-seed", type=int,
+                         help="Change GEPA RNG and PromptEvo evidence traversal while freezing the data split.")
     compare.add_argument("--workers", type=int, default=4)
     compare.add_argument("--metric-budget", type=int, default=2000)
     compare.add_argument("--iterations", type=int, default=5)

@@ -23,7 +23,9 @@ import os
 import re
 import random
 import fcntl
+from contextlib import contextmanager
 import socket
+import sqlite3
 import time
 import uuid
 import urllib.error
@@ -125,6 +127,8 @@ _REMOTE_RETRYABLE_MARKERS = (
     "apiconnectionerror",
     "api timeout error",
     "apitimeouterror",
+    "provider response omitted choices",
+    "provider response has no choices",
     "econnreset",
 )
 _REMOTE_NONRETRYABLE_MARKERS = (
@@ -595,6 +599,57 @@ def estimate_cny(input_tokens: int, output_tokens: int, model: str = "deepseek-v
     return (hit * p["in_hit"] + miss * p["in_miss"] + output_tokens * p["out"]) / 1_000_000
 
 
+class RemoteTokenBudgetExceeded(RuntimeError):
+    pass
+
+
+@contextmanager
+def _token_ledger_lock(database):
+    lock_path = os.getenv("TERRABOX_LONGCAT_TOKEN_LOCK", database + ".lock")
+    Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def reserve_longcat_tokens(payload: dict, role: str):
+    """Reserve estimated input and the output cap, then settle with API usage."""
+    database = os.getenv("TERRABOX_LONGCAT_TOKEN_LEDGER")
+    if not database:
+        return lambda _usage: None
+    limit = int(os.environ["TERRABOX_LONGCAT_TOKEN_LIMIT"])
+    estimated = len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) + 128 + int(payload["max_tokens"])
+    with _token_ledger_lock(database):
+        with sqlite3.connect(database, timeout=30) as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS charges "
+                "(id INTEGER PRIMARY KEY, role TEXT, tokens INTEGER, measured INTEGER)"
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            spent = connection.execute("SELECT COALESCE(SUM(tokens), 0) FROM charges").fetchone()[0]
+            if spent + estimated > limit:
+                raise RemoteTokenBudgetExceeded(
+                    f"LongCat ledger at {spent:,} tokens cannot reserve {estimated:,} of {limit:,}"
+                )
+            request_id = connection.execute("INSERT INTO charges (role, tokens, measured) VALUES (?, ?, 0)",
+                                            (role, estimated)).lastrowid
+
+    def settle(usage):
+        if not usage:
+            return
+        tokens = usage.get("total_tokens")
+        if tokens is None and "prompt_tokens" in usage and "completion_tokens" in usage:
+            tokens = usage["prompt_tokens"] + usage["completion_tokens"]
+        if tokens is not None:
+            with _token_ledger_lock(database):
+                with sqlite3.connect(database, timeout=30) as connection:
+                    connection.execute(
+                        "UPDATE charges SET tokens = ?, measured = 1 WHERE id = ?", (tokens, request_id)
+                    )
+
+    return settle
+
+
 class RemoteChatClient:
     """外部 OpenAI 兼容 API 客户端(与 EvolutionLLMClient 同接口:call / call_json)。
     走默认 urllib opener(respect http_proxy),带 Authorization 头;捕获 usage 计费。"""
@@ -642,9 +697,17 @@ class RemoteChatClient:
         max_retries = remote_llm_max_retries()
         for attempt in range(max_retries + 1):
             try:
+                settle = (reserve_longcat_tokens(payload, os.getenv("TERRABOX_LONGCAT_USAGE_ROLE", "remote_chat"))
+                          if self.spec.name == "longcat" else None)
                 _pace_remote_llm_request(self.spec.name)
                 with urllib.request.urlopen(req, timeout=remote_llm_timeout_seconds()) as r:  # 默认 opener → 用代理
                     data = json.loads(r.read().decode())
+                if not isinstance(data, dict) or not isinstance(data.get("choices"), list) or not data["choices"]:
+                    error = data.get("error") if isinstance(data, dict) else None
+                    detail = json.dumps(error, ensure_ascii=False) if error else "empty or missing choices"
+                    raise RuntimeError(f"Provider response omitted choices: {detail}")
+                if settle:
+                    settle(data.get("usage"))
                 break
             except Exception as exc:
                 if attempt >= max_retries or not is_retryable_remote_error(exc):

@@ -151,7 +151,7 @@ class RemoteSAMDockerManager(BaseServiceManager):
             "docker", "run", "-d",
             "--name", cls.CONTAINER_NAME,
             *labels_for_lease(lease),
-            "--gpus", f"device={lease.gpu_devices}",
+            "--gpus", f'"device={lease.gpu_devices}"',
             "-p", f"{lease.port}:{lease.internal_port}",
             "-v", f"{cls.DATA_MOUNT_HOST}:{cls.DATA_MOUNT_HOST}",
             # Mount pretrained_weights as /checkpoints (source code is baked into the image)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shlex
 import subprocess
@@ -9,7 +10,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .data_builder import DEFAULT_STORE, DEFAULT_TOOL_CATALOG, DEFAULT_TRAIN_DATA, load_tool_catalog, prepare_dataset
+from .data_builder import (
+    DEFAULT_SFT_SYSTEM_PROMPT,
+    DEFAULT_STORE,
+    DEFAULT_TOOL_CATALOG,
+    DEFAULT_TRAIN_DATA,
+    load_tool_catalog,
+    prepare_dataset,
+)
 from .reward_fn import compute_score
 
 
@@ -44,10 +52,15 @@ def build_grpo_command(
     max_prompt_length: int = 8192,
     max_response_length: int = 4096,
     rollout_n: int = 2,
-    rollout_gpu_memory_utilization: float = 0.25,
+    rollout_temperature: float | None = None,
+    clip_ratio_high: float | None = None,
+    use_kl_loss: bool | None = None,
+    kl_loss_coef: float = 0.001,
+    rollout_gpu_memory_utilization: float = 0.28,
     rollout_max_model_len: int = 10240,
     rollout_max_num_batched_tokens: int = 10240,
-    rollout_max_num_seqs: int = 1,
+    rollout_max_num_seqs: int | None = None,
+    enable_prefix_caching: bool = True,
     actor_ppo_max_token_len_per_gpu: int = 10240,
     rollout_log_prob_max_token_len_per_gpu: int = 10240,
     ref_log_prob_max_token_len_per_gpu: int = 10240,
@@ -62,6 +75,8 @@ def build_grpo_command(
     checkpoint_load_contents: tuple[str, ...] = ("model", "extra"),
     reward_trace_path: str | Path | None = None,
     online: bool = False,
+    artifact_credit: bool = False,
+    online_tool_protocol: str = "sft-json",
     tool_config_path: str | Path | None = None,
     agent_loop_config_path: str | Path | None = None,
     online_max_turns: int = 12,
@@ -73,15 +88,24 @@ def build_grpo_command(
             "Current veRL main_ppo only registers async server rollouts; "
             "hf rollout is not available here. Use vllm/sglang/trtllm."
         )
+    if artifact_credit and not online:
+        raise ValueError("--artifact-credit requires --online because it uses real tool observations")
+    if online_tool_protocol not in {"sft-json", "native"}:
+        raise ValueError("online_tool_protocol must be 'sft-json' or 'native'")
     rollout_top_k = "-1"
     # veRL requires PPO mini-batch size to be divisible by the actor data-parallel
     # size. For our 4x3090 smoke runs, using the full train batch avoids the
     # ``mini_batch_size % dp_size`` assertion while keeping the CLI simple.
     ppo_mini_batch_size = max(1, train_batch_size)
+    effective_max_num_seqs = (
+        max(1, int(rollout_max_num_seqs))
+        if rollout_max_num_seqs is not None
+        else max(1, int(train_batch_size) * int(rollout_n))
+    )
     cmd = [
         str(python_executable or sys.executable),
         "-m",
-        "verl.trainer.main_ppo",
+        "terrabox.evolution.artifact_credit_rl.train" if artifact_credit else "verl.trainer.main_ppo",
         "algorithm.adv_estimator=grpo",
         f"data.train_files={train_file}",
         f"data.val_files={val_file}",
@@ -109,8 +133,8 @@ def build_grpo_command(
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
         "actor_rollout_ref.actor.use_dynamic_bsz=True",
         f"actor_rollout_ref.actor.ppo_max_token_len_per_gpu={actor_ppo_max_token_len_per_gpu}",
-        "actor_rollout_ref.actor.use_kl_loss=True",
-        "actor_rollout_ref.actor.kl_loss_coef=0.001",
+        f"actor_rollout_ref.actor.use_kl_loss={str(True if use_kl_loss is None else bool(use_kl_loss))}",
+        f"actor_rollout_ref.actor.kl_loss_coef={kl_loss_coef}",
         "actor_rollout_ref.actor.kl_loss_type=low_var_kl",
         "actor_rollout_ref.actor.entropy_coeff=0",
         "actor_rollout_ref.actor.calculate_entropy=False",
@@ -126,13 +150,19 @@ def build_grpo_command(
         f"actor_rollout_ref.rollout.gpu_memory_utilization={rollout_gpu_memory_utilization}",
         f"actor_rollout_ref.rollout.max_model_len={rollout_max_model_len}",
         f"actor_rollout_ref.rollout.max_num_batched_tokens={rollout_max_num_batched_tokens}",
-        f"actor_rollout_ref.rollout.max_num_seqs={rollout_max_num_seqs}",
+        f"actor_rollout_ref.rollout.max_num_seqs={effective_max_num_seqs}",
         "actor_rollout_ref.rollout.enable_chunked_prefill=False",
         "actor_rollout_ref.rollout.enforce_eager=True",
         f"actor_rollout_ref.rollout.free_cache_engine={str(free_cache_engine)}",
-        "actor_rollout_ref.rollout.enable_prefix_caching=False",
+        f"actor_rollout_ref.rollout.enable_prefix_caching={str(bool(enable_prefix_caching))}",
         f"actor_rollout_ref.rollout.top_k={rollout_top_k}",
         f"actor_rollout_ref.rollout.n={rollout_n}",
+    ]
+    if rollout_temperature is not None:
+        cmd.append(f"actor_rollout_ref.rollout.temperature={rollout_temperature}")
+    if clip_ratio_high is not None:
+        cmd.append(f"actor_rollout_ref.actor.clip_ratio_high={clip_ratio_high}")
+    cmd.extend([
         "actor_rollout_ref.rollout.calculate_log_probs=True",
         "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1",
         "actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True",
@@ -159,7 +189,7 @@ def build_grpo_command(
         f"trainer.test_freq={test_freq}",
         f"trainer.val_before_train={str(val_before_train)}",
         "trainer.total_epochs=1",
-    ]
+    ])
     if resume_from_path:
         cmd.append(f"trainer.resume_from_path={resume_from_path}")
     save_contents = "[" + ",".join(checkpoint_save_contents) + "]"
@@ -177,7 +207,10 @@ def build_grpo_command(
             raise ValueError("online=True requires tool_config_path and agent_loop_config_path")
         cmd.extend(
             [
-                f"data.tool_config_path={tool_config_path}",
+                # The SFT checkpoint already sees the complete JSON tool
+                # catalog in system_prompt.txt. Loading native schemas on the
+                # dataset side duplicates them during prompt-length filtering.
+                "data.tool_config_path=null",
                 "data.function_tool_path=null",
                 "+data.need_tools_kwargs=True",
                 "actor_rollout_ref.rollout.multi_turn.enable=True",
@@ -188,7 +221,10 @@ def build_grpo_command(
                 "actor_rollout_ref.rollout.multi_turn.max_parallel_calls=1",
                 f"actor_rollout_ref.rollout.multi_turn.max_tool_response_length={online_max_tool_response_length}",
                 "actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side=middle",
-                "actor_rollout_ref.rollout.multi_turn.format=hermes",
+                # The target SFT checkpoint emits JSON `actions`; keep its
+                # trained action protocol consistent during online RL.
+                "actor_rollout_ref.rollout.multi_turn.format="
+                + ("terrabox_sft_json" if online_tool_protocol == "sft-json" else "hermes"),
                 # On 24GB cards, collecting a full FSDP state dict just to transfer
                 # LoRA adapters can OOM before the first rollout. veRL's layered
                 # path materializes one wrapped layer at a time instead.
@@ -201,12 +237,15 @@ def build_grpo_command(
                 f"actor_rollout_ref.rollout.agent.agent_loop_config_path={agent_loop_config_path}",
             ]
         )
-        # Pure online GRPO does not use a KL reward. Disable the actor
-        # KL/entropy branch to avoid full-vocabulary entropy allocations on 24GB
-        # cards; this does not change the tool reward or rollout behavior.
+        # Keep full-vocabulary entropy disabled to avoid 24GB OOM.  When
+        # ``--use-kl-loss`` is explicitly requested in online mode, retain
+        # low-variance token-level KL anchoring against the SFT reference policy.
+        online_use_kl = bool(use_kl_loss) if use_kl_loss is not None else False
         cmd.extend(
             [
-                "actor_rollout_ref.actor.use_kl_loss=False",
+                f"actor_rollout_ref.actor.use_kl_loss={str(online_use_kl)}",
+                f"actor_rollout_ref.actor.kl_loss_coef={kl_loss_coef}",
+                "actor_rollout_ref.actor.kl_loss_type=low_var_kl",
                 "actor_rollout_ref.actor.calculate_entropy=False",
                 "actor_rollout_ref.actor.fsdp_config.entropy_from_logits_with_chunking=False",
                 "actor_rollout_ref.actor.fsdp_config.entropy_checkpointing=False",
@@ -223,29 +262,39 @@ def _exp_dir(name: str) -> Path:
     return DEFAULT_EXP_ROOT / name
 
 
-def _sanitize_openai_parameters(parameters: Any) -> dict[str, Any]:
-    """Return a veRL/Pydantic-compatible OpenAI function parameters schema."""
+_TOOL_PARAMETER_TYPE_OVERRIDES = {
+    ("osm_gis.add_pois_layer", "query"): ["object", "string"],
+    ("osm_gis.display_on_geotiff", "layers"): ["string", "array"],
+    ("osm_gis.display_on_map", "layers"): ["string", "array"],
+}
+
+
+def _sanitize_openai_parameters(parameters: Any, *, tool_slug: str = "") -> dict[str, Any]:
+    """Make OEA parameters acceptable to veRL without narrowing union inputs."""
     if not isinstance(parameters, dict):
         return {"type": "object", "properties": {}}
     schema = json.loads(json.dumps(parameters, ensure_ascii=False))
     schema.setdefault("type", "object")
-    props = schema.get("properties")
-    if isinstance(props, dict):
-        for spec in props.values():
-            if isinstance(spec, dict):
-                spec.setdefault("type", "string")
-    required = schema.get("required")
-    if required is not None and not isinstance(required, list):
-        schema["required"] = []
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for name, property_schema in properties.items():
+            if not isinstance(property_schema, dict) or property_schema.get("type"):
+                continue
+            types = _TOOL_PARAMETER_TYPE_OVERRIDES.get((tool_slug, name))
+            if types:
+                property_schema["type"] = types
     return schema
 
 
-def write_online_configs(*, tool_catalog: str | Path, output_dir: str | Path) -> dict[str, str]:
+def write_online_configs(
+    *, tool_catalog: str | Path, output_dir: str | Path, tool_protocol: str = "sft-json"
+) -> dict[str, str]:
     """Write veRL multi-turn tool and agent-loop configs for Terrabox OEA tools."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    catalog = load_tool_catalog(tool_catalog)
     tools = []
-    for tool in load_tool_catalog(tool_catalog):
+    for tool in catalog:
         slug = str(tool.get("slug") or "")
         function_name = str(tool.get("function_name") or slug.replace(".", "__"))
         if not slug or not function_name:
@@ -259,7 +308,9 @@ def write_online_configs(*, tool_catalog: str | Path, output_dir: str | Path) ->
                     "function": {
                         "name": function_name,
                         "description": str(tool.get("description") or slug),
-                        "parameters": _sanitize_openai_parameters(tool.get("parameters")),
+                        "parameters": _sanitize_openai_parameters(
+                            tool.get("parameters"), tool_slug=slug
+                        ),
                     },
                 },
             }
@@ -273,6 +324,7 @@ def write_online_configs(*, tool_catalog: str | Path, output_dir: str | Path) ->
                 {
                     "name": "terrabox_tool_agent",
                     "_target_": "terrabox.evolution.experience_evo_rl.online_agent_loop.TerraboxToolAgentLoop",
+                    "tool_protocol": tool_protocol,
                 }
             ],
             ensure_ascii=False,
@@ -288,6 +340,20 @@ def write_online_configs(*, tool_catalog: str | Path, output_dir: str | Path) ->
                 "agent_loop_config": str(agent_loop_config),
                 "num_tools": len(tools),
                 "tool_catalog": str(tool_catalog),
+                "tool_catalog_sha256": hashlib.sha256(
+                    json.dumps(catalog, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+                "verl_tool_schema_sha256": hashlib.sha256(
+                    json.dumps(tools, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+                "tool_protocol": tool_protocol,
+                "schema_projection": {
+                    "required_by": "veRL OpenAIFunctionToolSchema",
+                    "union_type_overrides": {
+                        f"{slug}.{name}": types
+                        for (slug, name), types in _TOOL_PARAMETER_TYPE_OVERRIDES.items()
+                    },
+                },
             },
             ensure_ascii=False,
             indent=2,
@@ -299,7 +365,9 @@ def write_online_configs(*, tool_catalog: str | Path, output_dir: str | Path) ->
 
 def cmd_write_online_configs(args: argparse.Namespace) -> None:
     out_dir = Path(args.output_dir or _exp_dir(args.experiment) / "configs")
-    result = write_online_configs(tool_catalog=args.tool_catalog, output_dir=out_dir)
+    result = write_online_configs(
+        tool_catalog=args.tool_catalog, output_dir=out_dir, tool_protocol=args.tool_protocol
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -319,6 +387,7 @@ def cmd_prepare_data(args: argparse.Namespace) -> None:
         parquet=True,
         online=args.online,
         artifact_root=artifact_root if args.online else None,
+        system_prompt_file=args.system_prompt_file,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
 
@@ -364,7 +433,11 @@ def cmd_train_grpo(args: argparse.Namespace) -> None:
     config_dir = exp_dir / "configs"
     online_configs = None
     if args.online:
-        online_configs = write_online_configs(tool_catalog=args.tool_catalog, output_dir=config_dir)
+        online_configs = write_online_configs(
+            tool_catalog=args.tool_catalog,
+            output_dir=config_dir,
+            tool_protocol=args.online_tool_protocol,
+        )
     cmd = build_grpo_command(
         train_file=train_file,
         val_file=val_file,
@@ -388,10 +461,15 @@ def cmd_train_grpo(args: argparse.Namespace) -> None:
         max_prompt_length=args.max_prompt_length,
         max_response_length=args.max_response_length,
         rollout_n=args.rollout_n,
+        rollout_temperature=args.rollout_temperature,
+        clip_ratio_high=args.clip_ratio_high,
+        use_kl_loss=args.use_kl_loss,
+        kl_loss_coef=args.kl_loss_coef,
         rollout_gpu_memory_utilization=args.rollout_gpu_memory_utilization,
         rollout_max_model_len=args.rollout_max_model_len,
         rollout_max_num_batched_tokens=args.rollout_max_num_batched_tokens,
         rollout_max_num_seqs=args.rollout_max_num_seqs,
+        enable_prefix_caching=not args.no_enable_prefix_caching,
         actor_ppo_max_token_len_per_gpu=args.actor_ppo_max_token_len_per_gpu,
         rollout_log_prob_max_token_len_per_gpu=args.rollout_log_prob_max_token_len_per_gpu,
         ref_log_prob_max_token_len_per_gpu=args.ref_log_prob_max_token_len_per_gpu,
@@ -406,6 +484,8 @@ def cmd_train_grpo(args: argparse.Namespace) -> None:
         checkpoint_load_contents=tuple(args.checkpoint_load_contents.split(",")),
         reward_trace_path=metrics_dir / "reward_traces.jsonl",
         online=args.online,
+        artifact_credit=args.artifact_credit,
+        online_tool_protocol=args.online_tool_protocol,
         tool_config_path=online_configs["tool_config"] if online_configs else None,
         agent_loop_config_path=online_configs["agent_loop_config"] if online_configs else None,
         online_max_turns=args.online_max_turns,
@@ -465,9 +545,12 @@ def cmd_train_grpo(args: argparse.Namespace) -> None:
         f"export TERRABOX_SERVICE_LOCK_DIR={shlex.quote(str(REPO_ROOT / 'tmp/service_locks'))}\n"
         f"export TERRABOX_EXPEVO_RL_REWARD_TRACE_PATH={shlex.quote(str(metrics_dir / 'reward_traces.jsonl'))}\n"
         f"export TERRABOX_ONLINE_RL_TRACE_PATH={shlex.quote(str(metrics_dir / 'online_episode_traces.jsonl'))}\n"
+        "export TERRABOX_ONLINE_RL_TRACE_RESPONSES=${TERRABOX_ONLINE_RL_TRACE_RESPONSES:-1}\n"
         f"export TERRABOX_ONLINE_RAW_OBSERVATION_TRACE_PATH={shlex.quote(str(metrics_dir / 'raw_tool_observations.jsonl'))}\n"
+        f"export TERRABOX_ARTIFACT_CREDIT_TRACE_PATH={shlex.quote(str(metrics_dir / 'artifact_credit_metrics.jsonl'))}\n"
         f"export TERRABOX_RESOURCE_MONITOR_PATH={shlex.quote(str(metrics_dir / 'resource_monitor.jsonl'))}\n"
-        "export TERRABOX_ONLINE_TOOL_CONTEXT_MAX_CHARS=${TERRABOX_ONLINE_TOOL_CONTEXT_MAX_CHARS:-8192}\n"
+        "export TERRABOX_ONLINE_TOOL_CONTEXT_MAX_CHARS=${TERRABOX_ONLINE_TOOL_CONTEXT_MAX_CHARS:-4096}\n"
+        "export TERRABOX_ONLINE_MAX_COMPLETION_TOKENS=${TERRABOX_ONLINE_MAX_COMPLETION_TOKENS:-1024}\n"
         f"{online_env}"
         + "\n"
         + "monitor_pid=''\n"
@@ -538,6 +621,7 @@ def main() -> None:
     p_data.add_argument("--experiment", required=True)
     p_data.add_argument("--task-file", default=str(DEFAULT_TRAIN_DATA))
     p_data.add_argument("--tool-catalog", default=str(DEFAULT_TOOL_CATALOG))
+    p_data.add_argument("--system-prompt-file", default=str(DEFAULT_SFT_SYSTEM_PROMPT))
     p_data.add_argument("--store-dir", default=str(DEFAULT_STORE))
     p_data.add_argument("--output-dir")
     p_data.add_argument("--limit", type=int, default=100)
@@ -552,6 +636,7 @@ def main() -> None:
     p_cfg = sub.add_parser("write-online-configs", help="Write veRL Terrabox tool and agent-loop configs")
     p_cfg.add_argument("--experiment", required=True)
     p_cfg.add_argument("--tool-catalog", default=str(DEFAULT_TOOL_CATALOG))
+    p_cfg.add_argument("--tool-protocol", choices=["native", "sft-json"], default="sft-json")
     p_cfg.add_argument("--output-dir")
     p_cfg.set_defaults(func=cmd_write_online_configs)
 
@@ -630,10 +715,34 @@ def main() -> None:
     p_train.add_argument("--max-prompt-length", type=int, default=8192)
     p_train.add_argument("--max-response-length", type=int, default=4096)
     p_train.add_argument("--rollout-n", type=int, default=2)
-    p_train.add_argument("--rollout-gpu-memory-utilization", type=float, default=0.25)
+    p_train.add_argument("--rollout-temperature", type=float, default=None)
+    p_train.add_argument("--clip-ratio-high", type=float, default=None)
+    p_train.add_argument(
+        "--use-kl-loss",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable low-variance KL loss against reference policy (defaults to False in --online mode unless explicitly enabled).",
+    )
+    p_train.add_argument(
+        "--kl-loss-coef",
+        type=float,
+        default=0.001,
+        help="KL loss coefficient when --use-kl-loss is enabled (e.g., 0.01 for SFT-anchored online RL).",
+    )
+    p_train.add_argument("--rollout-gpu-memory-utilization", type=float, default=0.28)
     p_train.add_argument("--rollout-max-model-len", type=int, default=10240)
     p_train.add_argument("--rollout-max-num-batched-tokens", type=int, default=10240)
-    p_train.add_argument("--rollout-max-num-seqs", type=int, default=1)
+    p_train.add_argument(
+        "--rollout-max-num-seqs",
+        type=int,
+        default=None,
+        help="vLLM rollout max_num_seqs; defaults to train_batch_size * rollout_n for parallel trajectory decoding.",
+    )
+    p_train.add_argument(
+        "--no-enable-prefix-caching",
+        action="store_true",
+        help="Disable vLLM prefix caching (enabled by default to reuse shared multi-turn system/tool prompt KV cache).",
+    )
     p_train.add_argument(
         "--actor-ppo-max-token-len-per-gpu",
         type=int,
@@ -670,6 +779,16 @@ def main() -> None:
         help="恢复时加载的 checkpoint 内容；model,extra 可用于模型状态恢复。",
     )
     p_train.add_argument("--online", action="store_true", help="Use veRL multi-turn Terrabox tool-agent loop")
+    p_train.add_argument(
+        "--artifact-credit", action="store_true",
+        help="Use provenance-aware within-state action credit (requires --online); default GRPO remains unchanged.",
+    )
+    p_train.add_argument(
+        "--online-tool-protocol",
+        choices=["native", "sft-json"],
+        default="sft-json",
+        help="Tool-call protocol used by the SFT start checkpoint and online agent loop.",
+    )
     p_train.add_argument("--online-max-turns", type=int, default=12)
     p_train.add_argument("--online-max-tool-response-length", type=int, default=8192)
     p_train.add_argument("--launch", action="store_true")

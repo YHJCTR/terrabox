@@ -1,5 +1,12 @@
 # API-Bank adapter
 
+## 2026-12-08 正式队列
+
+- `compare-methods --held-out-only` 评估冻结 test，并把范围、候选数写入 manifest。历史入口默认附带全量覆盖。
+- `promptevo_unpaired`、`promptevo_rewrite`、`promptevo_no_gate` 和 `promptevo_legacy_render` 在同一组的 conditional/whole 控制完成后执行。沿用 Stage1 补丁生成机制的消融复用控制组的 Stage1 提案，各方法保存独立的选择和测试记录。
+- `--optimization-seed` 改变 GEPA 搜索和 PromptEvo 证据遍历，继续用 `--seed` 冻结对话划分。论文分别报告普通调用、工具搜索和固定测试集上的重复优化。
+- `compare-methods --provider {longcat,deepseek}` 支持跨模型主对照（默认 `longcat`，保持旧 manifest 兼容）；`llm_cache/*.json` 同步记录 `in_hit`/`in_miss`/`usd` 便于 DeepSeek 费用观测。
+
 ## 外部方法固定划分对比（2026-09-19）
 
 用户更新要求：所有冻结方法最终都评测该设置全部 **389 条**，保存

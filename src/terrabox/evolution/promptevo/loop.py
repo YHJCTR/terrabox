@@ -204,34 +204,29 @@ class ContrastiveUpdater:
                dev_baseline_experiment: Optional[str] = None,
                candidate_cache_path: Optional[str] = None,
                patch_composition: str = "whole",
-               max_patch_subset_size: int = 2) -> UpdateResult:
+               max_patch_subset_size: int = 2,
+               single_version_diagnosis: Optional[Callable] = None) -> UpdateResult:
         # objective=None → 用 optimizer 的默认通用兜底(不预设优化某个具体指标)
         prompt_a = self.prompts.load(ver_a)
         prompt_b = self.prompts.load(ver_b)
-        am = self.metrics.per_task(exp_a); bm = self.metrics.per_task(exp_b)
-        at = {t.task_id: t for t in self.traces.traces(exp_a)}
-        bt = {t.task_id: t for t in self.traces.traces(exp_b)}
-        # 指标差按**配对任务集**算(两边同一批 task_id),避免 A 全量 vs B 部分的口径不一致
-        paired_ids = [t for t in am if t in bm]
-        agg_a = self.metrics.aggregate(exp_a, paired_ids); agg_b = self.metrics.aggregate(exp_b, paired_ids)
-        specs = self.metrics.metric_specs() if hasattr(self.metrics, "metric_specs") else None
-
-        # 1) 指标导航的配对采样
-        cases = sample_paired(am, bm, at, bt, render=default_render, skip_filter=self.skip_filter)
-
-        # 2) 多批归因(降方差);指标方向交给 specs+LLM 判断,框架不假设负=退步
         from .contrastive_optimizer import _DEFAULT_OBJECTIVE
         obj = objective or _DEFAULT_OBJECTIVE
-        attributions = self.optimizer.diagnose(
-            prompt_a,
-            prompt_b,
-            agg_a,
-            agg_b,
-            cases,
-            metric_specs=specs,
-            objective=obj,
-            max_tokens=diagnose_max_tokens,
-        )
+        if single_version_diagnosis:
+            agg_b = self.metrics.aggregate(exp_b)
+            attributions = single_version_diagnosis(prompt_b, agg_b, obj, diagnose_max_tokens)
+        else:
+            am, bm = self.metrics.per_task(exp_a), self.metrics.per_task(exp_b)
+            at = {t.task_id: t for t in self.traces.traces(exp_a)}
+            bt = {t.task_id: t for t in self.traces.traces(exp_b)}
+            paired_ids = [task_id for task_id in am if task_id in bm]
+            agg_a = self.metrics.aggregate(exp_a, paired_ids)
+            agg_b = self.metrics.aggregate(exp_b, paired_ids)
+            specs = self.metrics.metric_specs() if hasattr(self.metrics, "metric_specs") else None
+            cases = sample_paired(am, bm, at, bt, render=default_render, skip_filter=self.skip_filter)
+            attributions = self.optimizer.diagnose(
+                prompt_a, prompt_b, agg_a, agg_b, cases,
+                metric_specs=specs, objective=obj, max_tokens=diagnose_max_tokens,
+            )
 
         # 3) best-of-N 候选. Long-running rollout validation can be interrupted;
         # cache generated candidates so resume uses the same prompt fingerprints.

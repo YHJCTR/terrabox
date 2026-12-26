@@ -18,7 +18,12 @@ from typing import Any
 
 from ..ReAct.runner import build_rollout_env
 from ..reflection.data_split import load_shuffled_samples, sample_slice
-from .data_adapter import build_replayed_sft_dataset, write_chat_jsonl, write_eval_task_file
+from .data_adapter import (
+    build_replayed_sft_dataset,
+    prepare_current_harness_swift_data,
+    write_chat_jsonl,
+    write_eval_task_file,
+)
 from .swift_backend import DEFAULT_SWIFT_DIR, build_swift_export_command, build_swift_sft_command
 from .verl_backend import build_verl_sft_command, write_verl_sft_parquet
 
@@ -118,7 +123,10 @@ def _swift_length_preflight(
         messages = row.get("messages") or []
         if hasattr(tokenizer, "apply_chat_template"):
             encoded = tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=False
+                messages,
+                tools=row.get("tools"),
+                tokenize=True,
+                add_generation_prompt=False,
             )
             if isinstance(encoded, dict):
                 encoded = encoded.get("input_ids") or []
@@ -556,6 +564,18 @@ def cmd_prepare_data(args: argparse.Namespace) -> None:
         max_list_items=args.max_list_items,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
+def cmd_prepare_current_harness_swift_data(args: argparse.Namespace) -> None:
+    output_dir = Path(args.output_dir or experiment_dir(args.experiment) / "sft_data")
+    result = prepare_current_harness_swift_data(
+        args.source_file,
+        output_dir,
+        validation_fraction=args.validation_fraction,
+        seed=args.seed,
+        exclude_source_ids=set(args.exclude_source_id or []),
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 def cmd_prepare_replayed_data(args: argparse.Namespace) -> None:
@@ -1163,6 +1183,25 @@ def main() -> None:
     p_data.add_argument("--max-string-chars", type=int, default=800)
     p_data.add_argument("--max-list-items", type=int, default=8)
     p_data.set_defaults(func=cmd_prepare_data)
+
+    p_current_sft = sub.add_parser(
+        "prepare-current-harness-swift-data",
+        help="Prepare native-tool SFT rows with schemas and a train-only validation split",
+    )
+    p_current_sft.add_argument(
+        "--source-file", default="data/oea_current_harness_sft/train.jsonl"
+    )
+    p_current_sft.add_argument("--experiment", required=True)
+    p_current_sft.add_argument("--output-dir")
+    p_current_sft.add_argument("--validation-fraction", type=float, default=0.05)
+    p_current_sft.add_argument("--seed", type=int, default=42)
+    p_current_sft.add_argument(
+        "--exclude-source-id",
+        action="append",
+        default=[],
+        help="显式排除已确认超过训练上下文预算的源样本 ID，可重复传入",
+    )
+    p_current_sft.set_defaults(func=cmd_prepare_current_harness_swift_data)
 
     p_replayed = sub.add_parser(
         "prepare-replayed-data",

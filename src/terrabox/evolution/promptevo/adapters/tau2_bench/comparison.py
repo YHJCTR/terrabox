@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from terrabox.agent.llm_provider import make_llm_client
+from terrabox.evolution.promptevo.contrastive_optimizer import ContrastiveOptimizer
+from terrabox.evolution.promptevo.loop import ContrastiveUpdater
 from terrabox.evolution.promptevo.optimizer import PromptOptimizer
+from terrabox.evolution.promptevo.schemas import Attribution
+from terrabox.evolution.promptevo.contrastive_sampler import default_render
+from terrabox.evolution.promptevo.protocol_patch import parse_patch_proposal
 
 from .files import DEFAULT_TAU2_EXPERIMENTS_DIR, _write_json
 from .metrics import Tau2MetricProvider
@@ -40,7 +45,15 @@ from .runner import tau2_has_core_dependencies
 from .traces import Tau2TrajectorySource
 
 
-METHODS = ("base", "gepa", "scope", "aho", "promptevo", "evotool")
+COMPONENT_METHODS = (
+    "promptevo_full",
+    "promptevo_unpaired",
+    "promptevo_rewrite",
+    "promptevo_no_gate",
+    "promptevo_legacy_render",
+)
+METHODS = ("base", "gepa", "scope", "aho", "promptevo", "evotool", *COMPONENT_METHODS)
+DEFAULT_METHODS = ("base", "gepa", "scope", "aho", "promptevo", "evotool")
 
 
 def _sha(value: Any) -> str:
@@ -54,6 +67,46 @@ def _canonical(domain: str, task_id: str) -> str:
 def _task_id_from_metric(value: str) -> str:
     parts = value.split("::")
     return "::".join(parts[:2]) if len(parts) >= 2 else value
+
+
+def _paired_reward_effect(before: dict[str, float], after: dict[str, float]) -> dict[str, Any]:
+    common = sorted(set(before) & set(after))
+    gains = [task_id for task_id in common if after[task_id] > before[task_id] + 1e-9]
+    regressions = [task_id for task_id in common if after[task_id] < before[task_id] - 1e-9]
+    return {
+        "n_common": len(common),
+        "gain_count": len(gains),
+        "regression_count": len(regressions),
+        "unchanged_count": len(common) - len(gains) - len(regressions),
+        "gain_task_ids": gains,
+        "regression_task_ids": regressions,
+    }
+
+
+def _bootstrap_mean_ci(values: list[float], *, seed: int = 17, samples: int = 2000) -> list[float]:
+    if not values:
+        return [0.0, 0.0]
+    rng = random.Random(seed)
+    means = sorted(sum(rng.choices(values, k=len(values))) / len(values) for _ in range(samples))
+    return [means[int(0.025 * (samples - 1))], means[int(0.975 * (samples - 1))]]
+
+
+def _stratified_bootstrap_mean_ci(
+    task_values: dict[str, float], *, seed: int = 17, samples: int = 2000
+) -> list[float]:
+    groups: dict[str, list[float]] = {}
+    for task_id, value in task_values.items():
+        domain = task_id.split("::", 1)[0]
+        groups.setdefault(domain, []).append(float(value))
+    if not groups:
+        return [0.0, 0.0]
+    rng = random.Random(seed)
+    means = []
+    for _ in range(samples):
+        picked = [value for values in groups.values() for value in rng.choices(values, k=len(values))]
+        means.append(sum(picked) / len(picked))
+    means.sort()
+    return [means[int(0.025 * (samples - 1))], means[int(0.975 * (samples - 1))]]
 
 
 def _stable_domain_seed(seed: int, domain: str) -> int:
@@ -116,6 +169,11 @@ class Tau2Comparison:
         self.store = Tau2PromptStore(tau2_root=TAU2_ROOT)
         self.base = self.store.load("base")
         self.profile = PIPELINE_PROFILES[args.profile]
+        evaluation_trials = getattr(args, "evaluation_trials", None)
+        if evaluation_trials is not None:
+            if evaluation_trials < 1:
+                raise ValueError("evaluation-trials must be at least 1")
+            self.profile = replace(self.profile, num_trials=evaluation_trials)
         self.search_profile = replace(self.profile, num_trials=1)
         self.splits = _split_tasks(args.seed)
         self.manifest = {
@@ -257,6 +315,268 @@ class Tau2Comparison:
         })
         return chosen
 
+    def _component_rewards(self, experiment: str, task_ids: list[str]) -> dict[str, float]:
+        rows = self.metric_rows(experiment, task_ids)
+        return {
+            task_id: sum(float(metric.extra.get("reward") or 0.0) for metric in values) / len(values)
+            for task_id, values in rows.items() if values
+        }
+
+    def _component_rollout(self, prompt: str, label: str, task_ids: list[str]) -> str:
+        return self.rollout(
+            prompt,
+            f"promptevo_component_shared/{label}",
+            task_ids,
+            self.search_profile,
+        )
+
+    def _component_stage1(self) -> dict[str, Any]:
+        shared = self.root / "promptevo_component_shared"
+        checkpoint = shared / "stage1_summary.json"
+        if checkpoint.is_file():
+            return json.loads(checkpoint.read_text(encoding="utf-8"))
+
+        shared.mkdir(parents=True, exist_ok=True)
+        versions = shared / "versions"
+        store = Tau2PromptStore(versions_dir=str(versions), tau2_root=TAU2_ROOT)
+        candidate_cache_path = shared / "stage1_candidates.json"
+        base_train = self._component_rollout(self.base, "base_train", self.splits["train"])
+        base_dev = self._component_rollout(self.base, "base_dev", self.splits["dev"])
+        base_metrics = self.metrics(base_train)
+        dev_metrics = self.metrics(base_dev, self.splits["dev"])
+
+        cache = {"version": "tau2_component_stage1_v1", "attempts": 0, "proposals": []}
+        if candidate_cache_path.is_file():
+            try:
+                saved = json.loads(candidate_cache_path.read_text(encoding="utf-8"))
+                if saved.get("version") == cache["version"]:
+                    cache = saved
+            except (OSError, ValueError, TypeError):
+                pass
+        optimizer = PromptOptimizer(
+            llm_client=self.client,
+            max_growth_ratio=1.5,
+            meta_prompt_version="v2",
+            protocol_mode="conditional",
+        )
+        trace_text = self.traces(base_train)
+        while int(cache.get("attempts") or 0) < self.args.promptevo_candidates:
+            proposal = optimizer.propose_protocol_patches(
+                self.base,
+                trace_text,
+                max_tokens=self.args.optimizer_max_tokens,
+                metric_block=json.dumps(base_metrics, ensure_ascii=False),
+                comparison=(
+                    "Stage1 component-ablation experiment. Use only Base train traces and metrics. "
+                    "Keep customer-service behavior general across tau2 domains."
+                ),
+            )
+            cache["attempts"] = int(cache.get("attempts") or 0) + 1
+            if proposal is not None:
+                cache.setdefault("proposals", []).append(proposal.to_dict())
+            _write_json(candidate_cache_path, cache)
+
+        baseline_rewards = self._component_rewards(base_dev, self.splits["dev"])
+        candidate_records = []
+        for index, proposal in enumerate(cache.get("proposals", [])[: self.args.promptevo_candidates]):
+            prompt = str(proposal.get("compiled_prompt") or "")
+            if not prompt.strip():
+                continue
+            candidate_path = self._component_rollout(
+                prompt, f"validation/stage1_candidate_{index}", self.splits["dev"]
+            )
+            metrics = self.metrics(candidate_path, self.splits["dev"])
+            effect = _paired_reward_effect(
+                baseline_rewards, self._component_rewards(candidate_path, self.splits["dev"])
+            )
+            candidate_records.append({
+                "index": index,
+                "experiment": candidate_path,
+                "prompt_sha256": _sha(prompt),
+                "metrics": metrics,
+                "paired_effect": effect,
+                "proposal": proposal,
+                "passed_gate": effect["n_common"] == len(self.splits["dev"])
+                and effect["regression_count"] == 0 and effect["gain_count"] > 0,
+            })
+
+        eligible = [item for item in candidate_records if item["passed_gate"]]
+        selected = max(
+            eligible,
+            key=lambda item: (
+                float(item["metrics"].get("macro_domain_reward") or 0.0),
+                float(item["metrics"].get("avg_reward") or 0.0),
+                float(item["metrics"].get("success_rate") or 0.0),
+            ),
+            default=None,
+        )
+        stage1_prompt = str(selected["proposal"]["compiled_prompt"]) if selected else self.base
+        stage1_version = "tau2_component_stage1"
+        stage1_prompt_path = store.save(stage1_version, stage1_prompt, {
+            "accepted": selected is not None,
+            "selected_candidate": selected["index"] if selected else None,
+            "base_dev_metrics": dev_metrics,
+            "candidate_validation": candidate_records,
+            "selection_gate": "paired task reward has at least one gain and no regressions",
+        })
+        stage1_train = self._component_rollout(
+            stage1_prompt, "stage1_train", self.splits["train"]
+        )
+        stage1_dev = self._component_rollout(stage1_prompt, "stage1_dev", self.splits["dev"])
+        result = {
+            "stage1_version": stage1_version,
+            "stage1_prompt_path": stage1_prompt_path,
+            "stage1_prompt_sha256": _sha(stage1_prompt),
+            "stage1_accepted": selected is not None,
+            "selected_candidate": selected["index"] if selected else None,
+            "base_train_results": base_train,
+            "base_dev_results": base_dev,
+            "stage1_train_results": stage1_train,
+            "stage1_dev_results": stage1_dev,
+            "train_task_count": len(self.splits["train"]),
+            "dev_task_count": len(self.splits["dev"]),
+            "base_train_metrics": base_metrics,
+            "base_dev_metrics": dev_metrics,
+            "stage1_dev_metrics": self.metrics(stage1_dev, self.splits["dev"]),
+            "candidate_validation": candidate_records,
+        }
+        _write_json(checkpoint, result)
+        return result
+
+    def promptevo_component_method(self, ablation: str) -> str:
+        from types import SimpleNamespace
+
+        stage1 = self._component_stage1()
+        method = "promptevo_full" if ablation == "full" else f"promptevo_{ablation}"
+        method_dir = self.root / method
+        checkpoint = method_dir / "component_stage2.json"
+        if checkpoint.is_file():
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            prompt_path = Path(str(saved.get("prompt_path") or ""))
+            if prompt_path.is_file():
+                return prompt_path.read_text(encoding="utf-8").strip()
+
+        shared = self.root / "promptevo_component_shared"
+        store = Tau2PromptStore(versions_dir=str(shared / "versions"), tau2_root=TAU2_ROOT)
+        source = Tau2TrajectorySource(results_path_fn=lambda exp: exp)
+        metrics = Tau2MetricProvider(results_path_fn=lambda exp: exp)
+        outer = self
+
+        class ValidationRunner:
+            def run(self, prompt: str, task_ids: list[str], experiment: str) -> str:
+                return outer.rollout(
+                    prompt,
+                    f"promptevo_component_shared/stage2/{method}/{experiment}",
+                    task_ids,
+                    outer.search_profile,
+                )
+
+        def paired_gate(after: dict[str, Any], before: dict[str, Any], context: dict[str, Any]) -> bool:
+            task_ids = list(context.get("task_ids") or [])
+            before_rewards = self._component_rewards(
+                str(context.get("baseline_experiment") or stage1["stage1_dev_results"]), task_ids
+            )
+            after_rewards = self._component_rewards(
+                str(context.get("candidate_experiment") or ""), task_ids
+            )
+            effect = _paired_reward_effect(before_rewards, after_rewards)
+            return (
+                effect["n_common"] == len(task_ids)
+                and effect["regression_count"] == 0
+                and effect["gain_count"] > 0
+            )
+
+        def diagnose_single_version(prompt: str, aggregate: dict[str, Any], objective: str, max_tokens: int):
+            traces = list(source.traces(stage1["stage1_train_results"]))
+            failed = [trace for trace in traces if not trace.success]
+            successful = [trace for trace in traces if trace.success]
+            picked = (failed[:6] + successful[:2])[:8]
+            attributions = []
+            for offset in range(0, len(picked), 4):
+                examples = "\n\n".join(default_render(trace, 1800) for trace in picked[offset:offset + 4])
+                reply = self.client.call_json(
+                    f"Objective: {objective}\nStatic instruction:\n{prompt}\n"
+                    f"Current metrics: {json.dumps(aggregate, ensure_ascii=False)}\n"
+                    f"Observed tau2 traces:\n{examples}\n"
+                    "Return JSON with an attributions array. Each item uses edit_ref, effect, dims, evidence. "
+                    "Identify general prompt-fixable behavior, with no task-specific instructions.",
+                    system="Diagnose tau2 agent behavior from one version's observed traces.",
+                    max_tokens=max_tokens,
+                )
+                for item in (reply or {}).get("attributions", []):
+                    if isinstance(item, dict):
+                        attributions.append(Attribution(
+                            edit_ref=str(item.get("edit_ref") or ""),
+                            effect=str(item.get("effect") or ""),
+                            dims=item.get("dims") if isinstance(item.get("dims"), list) else [],
+                            evidence=str(item.get("evidence") or ""),
+                        ))
+            return attributions
+
+        prompt_format = "prompt" if ablation == "rewrite" else "patch"
+        updater = ContrastiveUpdater(
+            store,
+            source,
+            metrics,
+            optimizer=ContrastiveOptimizer(
+                llm=self.client,
+                meta_prompt_version="v2",
+                protocol_mode="conditional",
+                patch_render_mode="legacy" if ablation == "legacy_render" else None,
+                patch_evidence_label=(
+                    "Single-version Stage1 evidence" if ablation == "unpaired"
+                    else "Paired base/Stage1 evidence"
+                ),
+            ),
+            runner=ValidationRunner(),
+            score_fn=lambda value: (
+                float(value.get("avg_reward") or 0.0)
+                + 0.1 * float(value.get("worst_domain_reward") or 0.0)
+            ),
+            candidate_filter=None if ablation == "no_gate" else paired_gate,
+            acceptance_fn=lambda *_: True,
+            protocol_mode="conditional",
+        )
+        objective = (
+            "Improve tau2 final reward across airline, retail, telecom, and banking_knowledge. "
+            "Preserve policy compliance, correct tool/state interactions, and required communication. "
+            "Use reusable instructions grounded in train traces and protect task-level reward from regressions."
+        )
+        result = updater.update(
+            "base",
+            stage1["stage1_version"],
+            stage1["base_train_results"],
+            stage1["stage1_train_results"],
+            f"tau2_component_stage2_{ablation}",
+            dev_task_ids=self.splits["dev"],
+            dev_baseline_experiment=stage1["stage1_dev_results"],
+            n_candidates=self.args.promptevo_candidates,
+            max_success_drop=0.0,
+            objective=objective,
+            max_tokens=self.args.optimizer_max_tokens,
+            diagnose_max_tokens=self.args.optimizer_max_tokens,
+            proposal_format=prompt_format,
+            candidate_cache_path=str(method_dir / "stage2_candidates.json"),
+            patch_composition="whole",
+            single_version_diagnosis=diagnose_single_version if ablation == "unpaired" else None,
+        )
+        prompt = result.revised_prompt
+        prompt_path = store.save(f"tau2_component_stage2_{ablation}", prompt, {
+            "ablation": ablation,
+            "stage1_version": stage1["stage1_version"],
+            "result": result.to_dict(),
+            "validation_task_ids": self.splits["dev"],
+        })
+        _write_json(checkpoint, {
+            "ablation": ablation,
+            "prompt_path": prompt_path,
+            "prompt_sha256": _sha(prompt),
+            "result": result.to_dict(),
+            "validation_task_ids": self.splits["dev"],
+            "shared_stage1_prompt_sha256": stage1["stage1_prompt_sha256"],
+        })
+        return prompt
+
     def gepa_method(self) -> str:
         repo = Path(self.args.methods_root) / "gepa"
         sys.path.insert(0, str(repo / "src"))
@@ -340,6 +660,55 @@ class Tau2Comparison:
         })
         return prompt
 
+    def write_component_paired_summary(self, methods: list[str]) -> None:
+        available = [method for method in methods if method in COMPONENT_METHODS]
+        if "base" not in methods or not available:
+            return
+        rewards = {}
+        result_paths = {}
+        for method in ["base", *available]:
+            result_path = self.root / method / "result.json"
+            if not result_path.is_file():
+                return
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            experiment = str(result.get("full_results_dir") or "")
+            result_paths[method] = experiment
+            rewards[method] = self._component_rewards(experiment, self.splits["test"])
+
+        pairs = [("base", method) for method in available]
+        if "promptevo_full" in rewards:
+            pairs.extend(("promptevo_full", method) for method in available if method != "promptevo_full")
+        comparisons = {}
+        for reference, candidate in pairs:
+            before, after = rewards[reference], rewards[candidate]
+            effect = _paired_reward_effect(before, after)
+            common = sorted(set(before) & set(after))
+            deltas = {task_id: after[task_id] - before[task_id] for task_id in common}
+            by_domain: dict[str, list[float]] = {}
+            for task_id, delta in deltas.items():
+                by_domain.setdefault(task_id.split("::", 1)[0], []).append(delta)
+            comparisons[f"{candidate}_vs_{reference}"] = {
+                **effect,
+                "mean_task_reward_delta": sum(deltas.values()) / len(deltas) if deltas else 0.0,
+                "stratified_bootstrap_95_ci": _stratified_bootstrap_mean_ci(
+                    deltas, seed=self.args.seed
+                ),
+                "by_domain_mean_delta": {
+                    domain: sum(values) / len(values) for domain, values in sorted(by_domain.items())
+                },
+                "task_reward_deltas": deltas,
+            }
+        _write_json(self.root / "component_ablation_analysis.json", {
+            "status": "complete",
+            "dataset": "tau2-bench",
+            "test_task_count": len(self.splits["test"]),
+            "trials_per_task": self.profile.num_trials,
+            "test_task_ids": self.splits["test"],
+            "metric": "mean final tau2 reward per task; bootstrap resamples tasks within each domain",
+            "results_paths": result_paths,
+            "comparisons": comparisons,
+        })
+
     def run(self) -> None:
         import fcntl
 
@@ -360,7 +729,10 @@ class Tau2Comparison:
                 self.state("running", phase="optimization", method=method)
                 method_dir = self.root / method
                 method_dir.mkdir(parents=True, exist_ok=True)
-                prompt = getattr(self, f"{method}_method")()
+                if method in COMPONENT_METHODS:
+                    prompt = self.promptevo_component_method(method.removeprefix("promptevo_"))
+                else:
+                    prompt = getattr(self, f"{method}_method")()
                 selected[method] = prompt
                 prompt_path.write_text(prompt.strip() + "\n", encoding="utf-8")
                 _write_json(method_dir / "prompt_meta.json", {
@@ -391,13 +763,14 @@ class Tau2Comparison:
                                                       for m in methods},
                 "note": "Held-out is tau2 official test; search uses train/dev only. Infrastructure errors are not task failures."
             })
+            self.write_component_paired_summary(methods)
             self.state("complete", methods=methods)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Unified tau2-bench static-prompt comparison")
     parser.add_argument("--group", required=True)
-    parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
+    parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(DEFAULT_METHODS))
     parser.add_argument("--provider", default="longcat", choices=["longcat", "deepseek"])
     parser.add_argument("--profile", default="longcat_agent4", choices=sorted(PIPELINE_PROFILES))
     parser.add_argument("--seed", type=int, default=20260920)
@@ -406,6 +779,9 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--trace-limit", type=int, default=20)
     parser.add_argument("--optimizer-max-tokens", type=int, default=12000)
+    parser.add_argument("--promptevo-candidates", type=int, default=3)
+    parser.add_argument("--evaluation-trials", type=int,
+                        help="Override the profile's test repetitions, keeping one task-level observation when set to 1.")
     args = parser.parse_args()
     os.environ.setdefault("TERRABOX_LONGCAT_THINKING", "disabled")
     os.environ.setdefault("TERRABOX_REMOTE_LLM_WORKLOAD", "tau2")

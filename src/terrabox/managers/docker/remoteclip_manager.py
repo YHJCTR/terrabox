@@ -105,7 +105,7 @@ class RemoteCLIPDockerManager(BaseServiceManager):
             "docker", "run", "-d",
             "--name", cls.CONTAINER_NAME,
             *labels_for_lease(lease),
-            "--gpus", f"device={lease.gpu_devices}",
+            "--gpus", f'"device={lease.gpu_devices}"',
             "-p", f"{lease.port}:{lease.internal_port}",
             "-v", f"{cls.DATA_MOUNT_HOST}:{cls.DATA_MOUNT_HOST}",
             "-v", f"{cls.CKPT_HOST}:/checkpoints:ro",

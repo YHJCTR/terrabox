@@ -34,6 +34,14 @@ SCOPE/AHO/EvoTool 标为 agent-level adapted；不得把这些 adapted 版本写
 `coverage.json`，测试阶段必须覆盖 official test 的全部任务及 profile 指定
 trial 数。
 
+组件消融入口额外支持 `promptevo_full`、`promptevo_unpaired`、
+`promptevo_rewrite`、`promptevo_no_gate` 和 `promptevo_legacy_render`。
+这些变体共享一份 Stage1 检查点，只在 Stage2 改变一个机制，并把逐任务
+Base/候选 reward 写入 `component_ablation_analysis.json`。该文件的
+bootstrap 以任务为重采样单位，并在域内分层。`--evaluation-trials` 可显式
+覆盖测试重复次数。API-Bank 26 题不作为组件稳定性证据，tau2 四域测试才
+用于这项外部消融。
+
 当前 `banking_knowledge` 的 train/test helper 存在重叠，比较入口会使用固定
 seed 的本地 60/20/20 划分，并在 manifest 中记录该事实。
 

@@ -4,12 +4,41 @@ import time
 import unittest
 from unittest import mock
 
-from terrabox.agent.tool_executor import AgentToolExecutor
+from terrabox.agent.tool_executor import AgentToolExecutor, _timeout_for_tool
 from terrabox.core.registry import ToolSpec, registry
 from terrabox.toolkits import osm_gis
 
 
 class ToolTimeoutTests(unittest.TestCase):
+    def test_vlm_timeout_is_not_shortened_by_generic_timeout(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_timeout_for_tool("geo_perception.vlm_analyze"), 1800)
+
+        with mock.patch.dict(os.environ, {"TERRABOX_TOOL_TIMEOUT_SECONDS": "90"}, clear=True):
+            self.assertEqual(_timeout_for_tool("geo_perception.vlm_analyze"), 1800)
+            self.assertEqual(_timeout_for_tool("osm_gis.get_area_boundary"), 90)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TERRABOX_TOOL_TIMEOUT_SECONDS": "90",
+                "TERRABOX_VLM_TOOL_TIMEOUT_SECONDS": "1200",
+            },
+            clear=True,
+        ):
+            self.assertEqual(_timeout_for_tool("geo_perception.vlm_analyze"), 1200)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TERRABOX_TOOL_TIMEOUT_SECONDS": "90",
+                "TERRABOX_VLM_TOOL_TIMEOUT_SECONDS": "1200",
+                "TERRABOX_TOOL_TIMEOUT_GEO_PERCEPTION_VLM_ANALYZE": "600",
+            },
+            clear=True,
+        ):
+            self.assertEqual(_timeout_for_tool("geo_perception.vlm_analyze"), 600)
+
     def test_agent_tool_executor_returns_timeout_observation(self):
         slug = "timeout_test.sleep"
         registry.register_toolkit("timeout_test", "timeout tests")

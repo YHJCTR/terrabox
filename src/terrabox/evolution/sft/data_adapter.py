@@ -31,6 +31,155 @@ def _read_jsonl_dicts(path: str | Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _remove_duplicate_initial_plan(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """Align OEA's prefixed planning turn with the single-question rollout prompt.
+
+    Current-harness source rows commonly start with ``Question: ...``, an
+    assistant planning sentence, and then the same question again. At rollout
+    time the agent receives only the plain question, so retaining the first
+    two messages teaches it to stop after planning. Remove that prefix only
+    when the two user messages match after stripping known source wrappers.
+    """
+    if len(messages) < 4 or [item.get("role") for item in messages[:4]] != [
+        "system", "user", "assistant", "user"
+    ]:
+        return messages, False
+
+    first_user = str(messages[1].get("content") or "").strip()
+    planning_turn = messages[2]
+    second_user = str(messages[3].get("content") or "").strip()
+    if planning_turn.get("tool_calls"):
+        return messages, False
+
+    if first_user.startswith("Question: "):
+        first_user = first_user[len("Question: "):].strip()
+    for wrapper in ("<AGENT_PROMPT>", "Question: "):
+        if second_user.startswith(wrapper):
+            second_user = second_user[len(wrapper):].strip()
+
+    if first_user != second_user:
+        return messages, False
+    return [messages[0], *messages[3:]], True
+
+
+def prepare_current_harness_swift_data(
+    source_file: str | Path,
+    output_dir: str | Path,
+    *,
+    validation_fraction: float = 0.05,
+    seed: int = 42,
+    exclude_source_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Write current-harness SFT rows with native tool schemas and a train-only holdout."""
+    if not 0.0 < validation_fraction < 1.0:
+        raise ValueError("validation_fraction must be between 0 and 1")
+
+    source_path = Path(source_file)
+    source_bytes = source_path.read_bytes()
+    rows = _read_jsonl_dicts(source_path)
+    if len(rows) < 2:
+        raise ValueError("Current-harness SFT preparation requires at least two source rows")
+
+    catalog_hashes = {
+        hashlib.sha256(
+            json.dumps(row.get("tool_catalog") or [], ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        for row in rows
+    }
+    if len(catalog_hashes) != 1:
+        raise ValueError("Source rows must share one identical public tool catalog")
+
+    system_prompts = {
+        str((row.get("messages") or [{}])[0].get("content") or "")
+        for row in rows
+        if (row.get("messages") or [{}])[0].get("role") == "system"
+    }
+    if len(system_prompts) != 1:
+        raise ValueError("Source rows must share one identical system prompt")
+    system_prompt = next(iter(system_prompts))
+
+    prepared: list[dict[str, Any]] = []
+    removed_initial_plan_turns = 0
+    excluded_rows: list[dict[str, str]] = []
+    for index, row in enumerate(rows):
+        source_id = str(row.get("id") or row.get("task_id") or f"row_{index}")
+        if source_id in (exclude_source_ids or set()):
+            excluded_rows.append({"source_id": source_id, "reason": "explicitly_excluded_before_token_length_preflight"})
+            continue
+        messages = row.get("messages")
+        catalog = row.get("tool_catalog")
+        if not isinstance(messages, list) or not isinstance(catalog, list) or not catalog:
+            raise ValueError(f"Source row {index} is missing messages or tool_catalog")
+        tools = []
+        for tool in catalog:
+            if not isinstance(tool, dict):
+                raise ValueError(f"Source row {index} has an invalid tool schema")
+            name = str(tool.get("function_name") or str(tool.get("slug") or "").replace(".", "__"))
+            if not name or not isinstance(tool.get("parameters"), dict):
+                raise ValueError(f"Source row {index} has an incomplete tool schema")
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(tool.get("description") or ""),
+                    "parameters": tool["parameters"],
+                },
+            })
+        normalized_messages, removed = _remove_duplicate_initial_plan(messages)
+        removed_initial_plan_turns += int(removed)
+        prepared.append({"messages": normalized_messages, "tools": tools})
+
+    order = list(range(len(prepared)))
+    random.Random(seed).shuffle(order)
+    validation_count = max(1, round(len(order) * validation_fraction))
+    validation_indices = set(order[:validation_count])
+    train_rows = [row for index, row in enumerate(prepared) if index not in validation_indices]
+    validation_rows = [row for index, row in enumerate(prepared) if index in validation_indices]
+
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    train_path = output / "train.jsonl"
+    val_path = output / "val.jsonl"
+    system_prompt_path = output / "system_prompt.txt"
+
+    def write_rows(path: Path, output_rows: list[dict[str, Any]]) -> None:
+        with path.open("w", encoding="utf-8") as handle:
+            for row in output_rows:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    write_rows(train_path, train_rows)
+    write_rows(val_path, validation_rows)
+    system_prompt_path.write_text(system_prompt, encoding="utf-8")
+    manifest = {
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "source_file": str(source_path),
+        "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "source_rows": len(rows),
+        "explicitly_excluded_rows": excluded_rows,
+        "prepared_rows": len(prepared),
+        "train_rows": len(train_rows),
+        "validation_rows": len(validation_rows),
+        "validation_fraction": validation_fraction,
+        "seed": seed,
+        "validation_source": "deterministic holdout from OEA train split",
+        "test_split_used_for_validation": False,
+        "tool_catalog_sha256": next(iter(catalog_hashes)),
+        "tool_schema_format": "OpenAI function tools with current function_name values",
+        "system_prompt_file": str(system_prompt_path),
+        "system_prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
+        "initial_prompt_normalization": {
+            "policy": "remove leading Question:/assistant-plan/duplicate-question triplet only when normalized user texts match",
+            "rows_normalized": removed_initial_plan_turns,
+        },
+        "train_file": str(train_path),
+        "validation_file": str(val_path),
+    }
+    (output / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
 def _replay_is_usable(result: dict[str, Any], expected_tools: list[str]) -> tuple[bool, str]:
     """Return whether a gold replay is safe to turn into SFT supervision.
 

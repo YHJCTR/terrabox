@@ -238,7 +238,7 @@ class InstructSAMDockerManager(BaseServiceManager):
             "docker", "run", "-d",
             "--name", cls.CONTAINER_NAME,
             *labels_for_lease(lease),
-            "--gpus", f"device={lease.gpu_devices}",
+            "--gpus", f'"device={lease.gpu_devices}"',
             "-p", f"{lease.port}:{lease.internal_port}",
             # Allow the container to reach the host vLLM service (port 9000)
             "--add-host", "host.docker.internal:host-gateway",

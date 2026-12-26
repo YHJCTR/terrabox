@@ -46,6 +46,10 @@ checkout at `/data1/yuhongjie2/ToolBench`.
   current pipeline run.
 - Do not silently fall back to another benchmark implementation, another prompt
   slot, or synthetic metrics if the official pipeline fails.
+- 正式队列用 `TERRABOX_TOOLBENCH_PORT` 配独立 CPU 工具服务。启用 LongCat token 账本后，缓存未命中交由 LongCat 虚拟工具模拟，禁止写回上游缓存。调用失败时，`TERRABOX_TOOLBENCH_PROVIDER_FAILURE` 记录失败并使阶段退出。
+- 模拟服务的 LongCat 瞬时错误沿用 `TERRABOX_REMOTE_LLM_MAX_RETRIES`，每次尝试独立入账。若批次仍以 provider 错误退出，本次新增答案移入 `provider_failed_answers/`，原有答案可继续用于续跑。语义判分遇到格式错误最多请求三次，只保存带布尔判定的结果。
+- `paper-split-chain --split-limits TRAIN DEV TEST` 在每个组的既有划分内固定正式样本。`--gepa-metric-budget` 启用官方 GEPA 搜索与结构化反馈适配。没有候选通过 dev 时保留此前的 prompt，完全相同的冻结 prompt 复用已完成的评估。
+- `--agent-provider` 与 `--provider` 均支持 `longcat` 和 `deepseek`（同样走官方 `chatgpt_function` 远程路径、禁用 CUDA、不启本地 vLLM，支持 `TERRABOX_TOOLBENCH_READONLY_CACHE=1` 禁止写回上游缓存）；`paper-split-chain --include-test-stage1` 可在启用 GEPA 时额外保留 `test_stage1` 评测与语义判分。
 
 ## Metrics
 
@@ -69,3 +73,4 @@ checkout at `/data1/yuhongjie2/ToolBench`.
   calls.
 - For paper-style final reporting, use StableToolBench's official
   `toolbench/tooleval` conversion and pass-rate scripts on generated answers.
+- 启用 `--semantic-judge` 时，同一 LongCat 判分模板读取冻结测试轨迹，单独报告 LongCat-adapted semantic success。

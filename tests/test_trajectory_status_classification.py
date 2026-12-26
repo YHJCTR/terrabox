@@ -1,4 +1,7 @@
 import types
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
 
 import scripts.run_trajectory_experiment as rte
 
@@ -45,3 +48,45 @@ def test_quota_402_saved_result_is_not_transient_retryable():
 
     assert not rte.is_transient_failure(result)
     assert not rte.should_retry_saved_transient(result, 5)
+
+
+def test_native_rollout_manifest_records_explicit_system_prompt_hash(tmp_path, monkeypatch):
+    prompt_file = tmp_path / "system_prompt.txt"
+    prompt_file.write_text("frozen prompt", encoding="utf-8")
+    monkeypatch.delenv("TERRABOX_REACT_SYSTEM_PROMPT_FILE", raising=False)
+    monkeypatch.delenv("TERRABOX_SFT_JSON_ACTIONS", raising=False)
+    monkeypatch.delenv("TERRABOX_SFT_SYSTEM_PROMPT_FILE", raising=False)
+    args = SimpleNamespace(
+        tool_protocol="native",
+        system_prompt_file=str(prompt_file),
+        sft_system_prompt_file="",
+        agent_context_length=24576,
+        max_completion_tokens=4096,
+        use_docker=False,
+        task_file=str(tmp_path / "tasks.json"),
+        experiment="prompt-contract-test",
+        mode="standard",
+        port=9100,
+        max_iterations=15,
+        gpu_class="any",
+        llm_provider="local",
+    )
+    contract = rte._configure_rollout_contract(args)
+    manifest_path = rte._write_rollout_manifest(
+        tmp_path,
+        args=args,
+        config=SimpleNamespace(
+            use_local_llm=True,
+            local_llm_model_path="/models/qwen",
+            local_llm_gpu_devices="2",
+            local_llm_tensor_parallel=1,
+        ),
+        contract=contract,
+        allowed_slugs=["compute.calculator"],
+        workers=1,
+    )
+
+    manifest = __import__("json").loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["system_prompt_file"] == str(prompt_file.resolve())
+    assert manifest["system_prompt_sha256"] == hashlib.sha256(b"frozen prompt").hexdigest()
+    assert manifest["sft_system_prompt_sha256"] == ""

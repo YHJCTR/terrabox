@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 class Settings(BaseModel):
     DB_URL: str = Field(default="sqlite:///./terrabox_platform.db")
     JWT_SECRET: str = Field(default="dev_jwt_change_me")
-    JWT_EXPIRE_MIN: int = 60
+    JWT_EXPIRE_MIN: int = 24 * 60
     APIKEY_KDF_SECRET: str = Field(default="dev_apikey_kdf_change_me")
     ENV: str = Field(default="dev")
 
@@ -37,7 +37,7 @@ def _load_settings() -> Settings:
     return Settings(
         DB_URL=_get_env("TL_DB_URL", "sqlite:///./terrabox_platform.db"),
         JWT_SECRET=_get_env("TL_JWT_SECRET", "dev_jwt_change_me"),
-        JWT_EXPIRE_MIN=int(_get_env("TL_JWT_EXPIRE_MIN", "60")),
+        JWT_EXPIRE_MIN=int(_get_env("TL_JWT_EXPIRE_MIN", str(24 * 60))),
         APIKEY_KDF_SECRET=_get_env("TL_APIKEY_KDF_SECRET", "dev_apikey_kdf_change_me"),
         ENV=_get_env("TL_ENV", default_env),
         OAUTH_REDIRECT_URI=_get_env("OAUTH_REDIRECT_URI", "http://localhost:3000/auth/callback"),

@@ -8,14 +8,17 @@ prompt for the current experiment process.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
+import uuid
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
@@ -28,6 +31,7 @@ from terrabox.evolution.promptevo.contrastive_optimizer import ContrastiveOptimi
 from terrabox.evolution.promptevo.contrastive_sampler import default_render
 from terrabox.evolution.promptevo.loop import ContrastiveUpdater
 from terrabox.evolution.promptevo.optimizer import PromptOptimizer
+from terrabox.evolution.promptevo.schemas import Attribution
 
 from .core import (
     DEFAULT_STABLE_TOOLBENCH_ROOT,
@@ -47,13 +51,21 @@ from .runner import (
 )
 
 
-TOOLBENCH_PYTHON = "/data/yhj/miniconda3/envs/unsloth/bin/python"
+REMOTE_AGENT_PROVIDERS = ("longcat", "deepseek")
+TOOLBENCH_PYTHON = (
+    "/home/yuhongjie/miniconda3/envs/unsloth/bin/python"
+    if not Path("/data/yhj/miniconda3/envs/unsloth/bin/python").exists()
+    and Path("/home/yuhongjie/miniconda3/envs/unsloth/bin/python").exists()
+    else "/data/yhj/miniconda3/envs/unsloth/bin/python"
+)
 MODEL_PATH = "/data1/yuhongjie2/Earth-Agent/llm/qwen/3_8B"
 GPU_LANES = ((0, 9300), (1, 9301), (2, 9302), (3, 9303))
-TOOL_SERVER_PORT = 8081
+TOOL_SERVER_PORT = int(os.getenv("TERRABOX_TOOLBENCH_PORT", "8081"))
 TOOL_SERVER_URL = f"http://127.0.0.1:{TOOL_SERVER_PORT}/virtual"
 TOOL_SERVER_LOG_DIR = Path(__file__).resolve().parents[6] / "tmp" / "toolbench_server"
 TOOL_SERVER_RUNTIME_DIR = Path(__file__).resolve().parents[6] / "tmp" / "toolbench_server_runtime"
+if TOOL_SERVER_PORT != 8081:
+    TOOL_SERVER_RUNTIME_DIR /= str(TOOL_SERVER_PORT)
 
 
 @dataclass(frozen=True)
@@ -94,7 +106,12 @@ PIPELINE_PROFILES = {"qwen3_8b_official_dfs": StableToolBenchPipelineProfile()}
 def _write_json(path: str | Path, value: Any) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def experiment_dir(name: str, output_dir: str = DEFAULT_TOOLBENCH_EXPERIMENTS_DIR) -> str:
@@ -198,11 +215,15 @@ def _health(port: int) -> bool:
     return _http_ok(f"http://127.0.0.1:{port}/health")
 
 
+def _is_remote_agent_provider(profile: StableToolBenchPipelineProfile) -> bool:
+    return (profile.agent_provider or "").strip().lower() in REMOTE_AGENT_PROVIDERS
+
+
 def preflight(profile: StableToolBenchPipelineProfile = PIPELINE_PROFILES["qwen3_8b_official_dfs"]) -> dict[str, Any]:
     import_ok, import_reason = stable_toolbench_has_core_dependencies(
         stable_root=profile.stable_root,
         python_executable=profile.python_executable,
-        disable_cuda=profile.agent_provider == "longcat",
+        disable_cuda=_is_remote_agent_provider(profile),
     )
     proc = subprocess.run(
         [profile.python_executable, "-c", "import fastapi, uvicorn, slowapi, openai, yaml; print('ok')"],
@@ -214,7 +235,9 @@ def preflight(profile: StableToolBenchPipelineProfile = PIPELINE_PROFILES["qwen3
     server_ok = proc.returncode == 0
     query_counts = {group: len(_task_ids_for_group(profile, group)) for group in profile.stable_groups}
     return {
-        "ok": bool(import_ok and server_ok and Path(profile.model_host_path).exists()),
+        "ok": bool(import_ok and server_ok and (
+            _is_remote_agent_provider(profile) or Path(profile.model_host_path).exists()
+        )),
         "pipeline_import_ok": import_ok,
         "pipeline_import_reason": import_reason,
         "server_deps_ok": server_ok,
@@ -245,8 +268,8 @@ def _tool_server_runtime_config(profile: StableToolBenchPipelineProfile) -> Path
     api_base = ""
     api_key = ""
     model = ""
-    if provider == "longcat":
-        spec = resolve_provider("longcat")
+    if provider in REMOTE_AGENT_PROVIDERS:
+        spec = resolve_provider(provider)
         api_base = spec.base_url
         api_key = spec.api_key
         model = spec.model
@@ -262,7 +285,7 @@ def _tool_server_runtime_config(profile: StableToolBenchPipelineProfile) -> Path
         "rapidapi_key": os.getenv("TOOLBENCH_KEY", ""),
         "tools_folder": str((stable_server / "tools").resolve()),
         "cache_folder": str((stable_server / "tool_response_cache").resolve()),
-        "is_save": True,
+        "is_save": not (bool(os.getenv("TERRABOX_LONGCAT_TOKEN_LEDGER")) or os.getenv("TERRABOX_TOOLBENCH_READONLY_CACHE") == "1"),
         "port": TOOL_SERVER_PORT,
     }
     lines = []
@@ -288,11 +311,14 @@ def _ensure_tool_server(profile: StableToolBenchPipelineProfile) -> tuple[subpro
 import builtins
 import sys
 import importlib
+import time
 from pathlib import Path
+from terrabox.agent.llm_provider import is_retryable_remote_error
 
 server_main = Path({server_main!r})
 runtime_dir = Path({str(runtime_config.parent)!r})
-secret = {json.dumps(resolve_provider('longcat').api_key if profile.agent_provider == 'longcat' else '')}
+import yaml
+secret = yaml.safe_load((runtime_dir / 'config.yml').read_text())['api_key']
 orig_print = builtins.print
 
 def redacted_print(*args, **kwargs):
@@ -310,12 +336,61 @@ import os
 os.chdir(runtime_dir)
 tb_main = importlib.import_module('main')
 orig_fake_response_function_chat = tb_main.fake_response_function_chat
+agent_provider = {(profile.agent_provider or "").strip().lower()!r}
+if agent_provider in ('longcat', 'deepseek'):
+    from terrabox.agent.llm_provider import (
+        pace_remote_llm_request, remote_llm_max_retries,
+        remote_llm_timeout_seconds, reserve_longcat_tokens,
+    )
+    orig_openai = tb_main.OpenAI
+
+    def budgeted_openai(*args, **kwargs):
+        client = orig_openai(*args, max_retries=0, timeout=remote_llm_timeout_seconds(), **kwargs)
+        orig_create = client.chat.completions.create
+
+        def create(**payload):
+            model_name = str(payload.get('model') or '')
+            if agent_provider == 'longcat' or (agent_provider == 'deepseek' and model_name.startswith('deepseek-v4-')):
+                payload['extra_body'] = {{'thinking': {{'type': 'disabled'}}}}
+            max_retries = remote_llm_max_retries()
+            for attempt in range(max_retries + 1):
+                settle = reserve_longcat_tokens(payload, 'toolbench_simulator') if agent_provider == 'longcat' else (lambda _u: None)
+                pace_remote_llm_request(agent_provider)
+                try:
+                    result = orig_create(**payload)
+                except Exception as exc:
+                    if attempt >= max_retries or not is_retryable_remote_error(exc):
+                        raise
+                    print(f"ToolBench simulator transient error {{type(exc).__name__}}; retry {{attempt + 1}}/{{max_retries}}")
+                    time.sleep(min(30, 2 ** attempt))
+                    continue
+                settle(result.usage.model_dump() if result.usage else None)
+                return result
+
+        client.chat.completions.create = create
+        return client
+
+    tb_main.OpenAI = budgeted_openai
 
 def safe_fake_response_function_chat(api_example, tool_input, api_doc):
     try:
         result = orig_fake_response_function_chat(api_example, tool_input, api_doc)
     except Exception as exc:
         print(f"ToolBench fake-response fallback after {{type(exc).__name__}}: {{exc}}")
+        if isinstance(exc, TypeError) and "NoneType" in str(exc) and "iterable" in str(exc):
+            # StableToolBench's upstream fake-response parser assumes the
+            # provider always returns textual content. If parsing fails,
+            # preserve this call as an explicit tool error.
+            return {{"error": "LongCat simulator returned no parseable JSON response",
+                     "response": ""}}
+        marker = os.getenv('TERRABOX_TOOLBENCH_PROVIDER_FAILURE')
+        if marker:
+            label = 'LongCatRetryExhausted' if is_retryable_remote_error(exc) else type(exc).__name__
+            try:
+                with Path(marker).open('x', encoding='utf-8') as handle:
+                    handle.write(label)
+            except FileExistsError:
+                pass
         result = None
     if result is None:
         return tb_main.json.dumps({{"error": "Failed to generate fake response", "response": ""}})
@@ -327,6 +402,13 @@ tb_main.uvicorn.run(app=tb_main.app, host='127.0.0.1', port=tb_main.CONFIG['port
     proc = subprocess.Popen(
         [profile.python_executable, "-c", wrapper],
         cwd=str(runtime_config.parent),
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(filter(None, (
+                str(Path(__file__).resolve().parents[5]),
+                os.environ.get("PYTHONPATH"),
+            ))),
+        },
         stdout=log,
         stderr=subprocess.STDOUT,
         text=True,
@@ -430,8 +512,9 @@ def _run_stable_group(
     chatgpt_model = "gpt-4-turbo-2024-04-09"
     model_path = profile.served_model_name
     vllm_api_base = f"http://127.0.0.1:{port}/v1/"
-    if profile.agent_provider == "longcat":
-        spec = resolve_provider("longcat")
+    if _is_remote_agent_provider(profile):
+        remote_provider = (profile.agent_provider or "").strip().lower()
+        spec = resolve_provider(remote_provider)
         backbone_model = "chatgpt_function"
         chatgpt_model = spec.model
         model_path = spec.model
@@ -439,7 +522,7 @@ def _run_stable_group(
         env_overrides = {
             "OPENAI_API_BASE": spec.base_url,
             "OPENAI_KEY": spec.api_key,
-            "TERRABOX_TOOLBENCH_REQUEST_PROFILE": "longcat",
+            "TERRABOX_TOOLBENCH_REQUEST_PROFILE": remote_provider,
             "CUDA_VISIBLE_DEVICES": "",
         }
         workload = os.getenv("TERRABOX_REMOTE_LLM_WORKLOAD")
@@ -541,7 +624,11 @@ class _ToolBenchValidationRunner:
                 )
         finally:
             _stop_process(tool_proc)
-        return str(Path(experiment_dir(validation_experiment, self.profile.output_dir), "answers"))
+        answers = all_results_dir(validation_experiment, self.profile.output_dir)
+        observed = ToolBenchMetricProvider(results_dir_fn=lambda _: answers).per_task(validation_experiment)
+        if observed.keys() != wanted:
+            raise RuntimeError(f"ToolBench candidate output does not cover the requested tasks: {validation_experiment}")
+        return answers
 
 
 def _run_config_for_group(
@@ -554,8 +641,9 @@ def _run_config_for_group(
     model_path = profile.served_model_name
     vllm_api_base = "http://127.0.0.1:8084/v1/"
     env_overrides: dict[str, str] = {}
-    if profile.agent_provider == "longcat":
-        spec = resolve_provider("longcat")
+    if _is_remote_agent_provider(profile):
+        remote_provider = (profile.agent_provider or "").strip().lower()
+        spec = resolve_provider(remote_provider)
         backbone_model = "chatgpt_function"
         chatgpt_model = spec.model
         model_path = spec.model
@@ -563,7 +651,7 @@ def _run_config_for_group(
         env_overrides = {
             "OPENAI_API_BASE": spec.base_url,
             "OPENAI_KEY": spec.api_key,
-            "TERRABOX_TOOLBENCH_REQUEST_PROFILE": "longcat",
+            "TERRABOX_TOOLBENCH_REQUEST_PROFILE": remote_provider,
             "CUDA_VISIBLE_DEVICES": "",
         }
         workload = os.getenv("TERRABOX_REMOTE_LLM_WORKLOAD")
@@ -625,7 +713,7 @@ def rollout_experiment(
 
     def ensure_cached_tool_server() -> None:
         nonlocal tool_proc
-        if profile.agent_provider != "longcat":
+        if not _is_remote_agent_provider(profile):
             return
         with server_lock:
             if _http_ok(f"http://127.0.0.1:{TOOL_SERVER_PORT}/docs"):
@@ -638,7 +726,7 @@ def rollout_experiment(
         tool_proc, tool_log = _ensure_tool_server(profile)
         if tool_log:
             print(f"[{time.strftime('%F %T')}] tool server log: {tool_log}", flush=True)
-        if profile.agent_provider != "longcat":
+        if not _is_remote_agent_provider(profile):
             for gpu, port in profile.gpu_lanes:
                 containers.append(_start_server(stage, gpu, port, profile))
 
@@ -663,7 +751,7 @@ def rollout_experiment(
                     expected = len(_task_ids_for_group(profile, stable_group))
                     attempts = retry_counts.get(stable_group, 0)
                     if (
-                        profile.agent_provider == "longcat"
+                        _is_remote_agent_provider(profile)
                         and actual < expected
                         and attempts < max_service_restarts
                         and _tool_server_disconnect(exc)
@@ -684,7 +772,7 @@ def rollout_experiment(
 
         results: dict[str, str] = {}
         lanes = profile.gpu_lanes
-        if profile.agent_provider == "longcat":
+        if _is_remote_agent_provider(profile):
             lanes = tuple((index, 0) for index in range(max(1, profile.api_workers)))
         with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
             for future in as_completed([pool.submit(worker, port) for _, port in lanes]):
@@ -790,6 +878,8 @@ def optimize_stage1(
     validation_experiment: str | None = None,
     validation_profile: StableToolBenchPipelineProfile | None = None,
     validation_task_ids: list[str] | None = None,
+    retain_incumbent: bool = False,
+    ablation: str = "",
 ) -> str:
     if provider == "longcat":
         os.environ["TERRABOX_LONGCAT_THINKING"] = "disabled"
@@ -859,24 +949,38 @@ def optimize_stage1(
         base_prompt = store.load("base")
         candidates = []
         for _ in range(3):
-            proposal = optimizer.propose_protocol_patches(
-                base_prompt,
-                _sample_stage1_traces(base_results),
-                max_tokens=8000,
-                metric_block=json.dumps(metrics, ensure_ascii=False, indent=2),
-                comparison=(
-                    "Stage1: propose conservative typed protocol patches from Base rollout evidence. "
-                    "Prefer argument grounding, retry/recovery, stopping, answer-contract, or metric-guard patches "
-                    "that reduce repeated failures without encoding task-specific APIs."
-                ),
-            )
-            if proposal is not None:
-                candidates.append(proposal)
-        if not candidates:
-            raise RuntimeError("ToolBench Stage1 optimizer produced no typed protocol candidates for rollout validation")
+            if ablation == "rewrite":
+                proposal = optimizer.propose(
+                    base_prompt,
+                    _sample_stage1_traces(base_results),
+                    max_tokens=8000,
+                    metric_block=json.dumps(metrics, ensure_ascii=False, indent=2),
+                )
+                if proposal is not None and "{task_description}" in (proposal.revised_prompt or ""):
+                    candidates.append(("prompt", proposal))
+            else:
+                proposal = optimizer.propose_protocol_patches(
+                    base_prompt,
+                    _sample_stage1_traces(base_results),
+                    max_tokens=8000,
+                    metric_block=json.dumps(metrics, ensure_ascii=False, indent=2),
+                    comparison=(
+                        "Stage1: propose conservative typed protocol patches from Base rollout evidence. "
+                        "Prefer argument grounding, retry/recovery, stopping, answer-contract, or metric-guard patches "
+                        "that reduce repeated failures without encoding task-specific APIs."
+                    ),
+                )
+                if proposal is not None:
+                    candidates.append(("patch", proposal))
+        if not candidates and not retain_incumbent:
+            raise RuntimeError("ToolBench Stage1 optimizer produced no valid candidates for rollout validation")
         candidate_items = [
-            {"index": index, "prompt": candidate.compiled_prompt, "proposal": candidate.to_dict()}
-            for index, candidate in enumerate(candidates)
+            {
+                "index": index,
+                "prompt": candidate.revised_prompt if kind == "prompt" else candidate.compiled_prompt,
+                "proposal": candidate.to_dict(),
+            }
+            for index, (kind, candidate) in enumerate(candidates)
         ]
         _write_json(candidate_manifest_path, {
             "version": version,
@@ -912,6 +1016,9 @@ def optimize_stage1(
         candidate_results = validation_runner.run(candidate_prompt, validation_task_ids, candidate_experiment)
         after = validation_metrics.aggregate(candidate_results, validation_task_ids)
         passed_gate, gate_reasons = _toolbench_gate_report(after, dev_before)
+        if ablation == "no_gate":
+            passed_gate = True
+            gate_reasons = ["ablation=no_gate: regression gate disabled"]
         candidate_records.append({"index": index, "proposal": item.get("proposal", {}),
                                   "results": candidate_results, "dev_after": after,
                                   "gate_passed": passed_gate, "gate_reasons": gate_reasons})
@@ -923,11 +1030,16 @@ def optimize_stage1(
             selected_after = after
             selected_gate = {"passed": passed_gate, "reasons": gate_reasons}
     if selected_prompt is None or selected_after is None:
-        _write_json(proposal_path, {
+        rejected = {
             "version": version, "accepted": False, "base_experiment": base_experiment,
             "validation_experiment": validation_experiment, "dev_before": dev_before,
             "candidates": candidate_records, "optimizer_version": optimizer_version,
-        })
+        }
+        if retain_incumbent:
+            rejected["prompt_path"] = store.save(version, store.load("base"), rejected)
+            _write_json(proposal_path, rejected)
+            return rejected["prompt_path"]
+        _write_json(proposal_path, rejected)
         raise RuntimeError("ToolBench Stage1 typed patch candidates were rejected by protected held-out rollout validation")
     prompt_path = store.save(version, selected_prompt,
                              {"proposal": selected_proposal or {}, "base_experiment": base_experiment,
@@ -954,6 +1066,8 @@ def optimize_stage2(
     validation_experiment: str | None = None,
     validation_profile: StableToolBenchPipelineProfile | None = None,
     validation_task_ids: list[str] | None = None,
+    retain_incumbent: bool = False,
+    ablation: str = "",
 ) -> str:
     if provider == "longcat":
         os.environ["TERRABOX_LONGCAT_THINKING"] = "disabled"
@@ -965,7 +1079,7 @@ def optimize_stage2(
             saved = json.loads(contrastive_path.read_text(encoding="utf-8"))
             prompt_path = Path(str(saved.get("prompt_path") or ""))
             if (saved.get("version") == stage2_version
-                    and saved.get("accepted", True)
+                    and (saved.get("accepted", True) or retain_incumbent)
                     and prompt_path.is_file()):
                 return str(prompt_path)
         except (OSError, ValueError, TypeError):
@@ -1003,19 +1117,54 @@ def optimize_stage2(
             })
     validation_tasks = validation_task_ids or _toolbench_validation_task_ids(profile, base_results, n=12)
     validation_runner = _ToolBenchValidationRunner(record_experiment, validation_profile or profile)
+    llm_client = make_llm_client(provider)
+    source = ToolBenchTrajectorySource(results_dir_fn=lambda exp: exp)
+
+    def diagnose_single_version(prompt, aggregate, objective, max_tokens):
+        traces = list(source.traces(stage1_results))
+        ordered = sorted(traces, key=lambda trace: trace.success)[:8]
+        attributions = []
+        for start in range(0, max(1, len(ordered)), 4):
+            examples = "\n\n".join(default_render(trace, 2000) for trace in ordered[start:start + 4])
+            reply = llm_client.call_json(
+                f"Objective: {objective}\nStatic instruction:\n{prompt}\n"
+                f"Current metrics: {json.dumps(aggregate, ensure_ascii=False)}\n"
+                f"Observed traces:\n{examples}\n"
+                'Return JSON with an attributions array. Use keys edit_ref (existing clause), '
+                'effect (observed problem), dims (list of affected metrics), evidence (trace behavior). '
+                'Diagnose reusable changes without including task-specific details.',
+                system="Diagnose failures from the current agent version and its observed traces.",
+                max_tokens=max_tokens,
+            )
+            for item in (reply or {}).get("attributions", []):
+                if isinstance(item, dict):
+                    attributions.append(Attribution(
+                        edit_ref=str(item.get("edit_ref", "")), effect=str(item.get("effect", "")),
+                        dims=item["dims"] if isinstance(item.get("dims"), list) else [],
+                        evidence=str(item.get("evidence", "")),
+                    ))
+        return attributions
+
     updater = ContrastiveUpdater(
         store,
-        ToolBenchTrajectorySource(results_dir_fn=lambda exp: exp),
+        source,
         ToolBenchMetricProvider(results_dir_fn=lambda exp: exp),
-        optimizer=ContrastiveOptimizer(llm=make_llm_client(provider), meta_prompt_version=optimizer_version),
+        optimizer=ContrastiveOptimizer(
+            llm=llm_client,
+            meta_prompt_version=optimizer_version,
+            patch_evidence_label=("Single-version attribution evidence" if ablation == "unpaired"
+                                  else "Paired base/stage1 attribution evidence"),
+        ),
         runner=validation_runner,
         score_fn=_toolbench_candidate_score,
-        candidate_filter=lambda after, before: _toolbench_gate_report(after, before)[0],
-        acceptance_fn=lambda after, before, max_drop: _toolbench_gate_report(
-            after,
-            before,
-            max_success_drop=max_drop,
-        )[0],
+        candidate_filter=None if ablation == "no_gate" else (lambda after, before: _toolbench_gate_report(after, before)[0]),
+        acceptance_fn=(lambda *_: True) if ablation == "no_gate" else (
+            lambda after, before, max_drop: _toolbench_gate_report(
+                after,
+                before,
+                max_success_drop=max_drop,
+            )[0]
+        ),
     )
     result = updater.update(
         "base",
@@ -1034,23 +1183,29 @@ def optimize_stage2(
             "or metric guard behavior. Do not raise give-up, no-finish, tool-error, repetition, or average tool calls. "
             "Do not encode task-specific APIs, answers, entities, paths, or workflows."
         ),
-        proposal_format="patch",
+        proposal_format="prompt" if ablation == "rewrite" else "patch",
         dev_baseline_experiment=(
             all_results_dir(validation_experiment, (validation_profile or profile).output_dir)
             if validation_experiment else None
         ),
         candidate_cache_path=str(candidate_cache_path),
+        single_version_diagnosis=diagnose_single_version if ablation == "unpaired" else None,
     )
     if not result.accepted:
         # Static selection is diagnostic only. Do not turn an unvalidated
         # candidate into a formal benchmark prompt.
         record.mkdir(parents=True, exist_ok=True)
-        _write_json(contrastive_path, {"version": stage2_version,
+        rejected = {"version": stage2_version,
                                        "accepted": False,
                                        "result": result.to_dict(),
                                        "base_experiment": base_experiment,
                                        "stage1_experiment": stage1_experiment,
-                                       "optimizer_version": optimizer_version})
+                                       "optimizer_version": optimizer_version}
+        if retain_incumbent:
+            rejected["prompt_path"] = store.save(stage2_version, store.load(stage1_version), rejected)
+            _write_json(contrastive_path, rejected)
+            return rejected["prompt_path"]
+        _write_json(contrastive_path, rejected)
         raise RuntimeError(
             "ToolBench Stage2 candidate was not rollout-validated; refusing to "
             "launch a formal Stage2 rollout"
@@ -1169,12 +1324,110 @@ def _split_task_ids(manifest: dict[str, Any], split: str) -> list[str]:
     return [str(task_id) for group in groups.values() for task_id in group]
 
 
+def _paper_gepa(root, stem, profile, train_ids, dev_ids, seed, metric_budget, methods_root, provider="longcat"):
+    sys.path.insert(0, str(Path(methods_root, "gepa", "src")))
+    import gepa
+    from gepa.core.adapter import EvaluationBatch
+
+    version = f"{stem}_gepa"
+    store = ToolBenchPromptStore(source_prompt_path=str(Path(
+        profile.stable_root, "toolbench", "inference", "Prompts", "ReAct_prompts.py"
+    )))
+    selection = root / "gepa_selection.json"
+    if selection.is_file():
+        store.load(version)
+        return version
+    runner = _ToolBenchValidationRunner(f"{stem}_gepa_search", profile)
+    metrics = ToolBenchMetricProvider(results_dir_fn=lambda directory: directory)
+    source = ToolBenchTrajectorySource(results_dir_fn=lambda directory: directory)
+    client = make_llm_client(provider)
+
+    class Adapter:
+        propose_new_texts = None
+
+        def evaluate(self, batch, candidate, capture_traces=False):
+            prompt = candidate["instruction"].strip()
+            key = hashlib.sha256(json.dumps([prompt, sorted(batch)]).encode()).hexdigest()[:24]
+            directory = runner.run(prompt, batch, f"gepa_{key}")
+            per_task = metrics.per_task(directory)
+            if not set(batch) <= per_task.keys():
+                raise RuntimeError("StableToolBench GEPA rollout is missing tasks")
+            outputs = [float(per_task[task_id].success) for task_id in batch]
+            traces = None
+            if capture_traces:
+                by_id = {trace.task_id: trace for trace in source.traces(directory)}
+                traces = [default_render(by_id[task_id], 2400) for task_id in batch]
+            return EvaluationBatch(outputs=outputs, scores=outputs, trajectories=traces)
+
+        def make_reflective_dataset(self, candidate, evaluation_batch, components_to_update):
+            examples = [
+                {"Observed trajectory": trace, "Structural success": bool(score)}
+                for trace, score in zip(evaluation_batch.trajectories, evaluation_batch.scores)
+            ]
+            return {component: examples for component in components_to_update}
+
+    tool_proc, _ = _ensure_tool_server(profile)
+    try:
+        result = gepa.optimize(
+            seed_candidate={"instruction": store.load("base")}, trainset=train_ids, valset=dev_ids,
+            adapter=Adapter(), reflection_lm=lambda prompt: client.call(prompt, max_tokens=4096),
+            max_metric_calls=metric_budget, reflection_minibatch_size=3, seed=seed,
+            run_dir=str(root / "gepa_search"), raise_on_exception=True, display_progress_bar=False,
+        )
+    finally:
+        _stop_process(tool_proc)
+    store.save(version, result.best_candidate["instruction"], {"optimizer": "GEPA"})
+    _write_json(selection, {"best_idx": result.best_idx, "scores": result.val_aggregate_scores,
+                            "candidates": result.candidates, "metric_budget": metric_budget,
+                            "boundary": "Official GEPA search with adapted StableToolBench structural feedback"})
+    return version
+
+
+def _paper_semantic_judge(root, result_directory, expected_ids, client, provider_label="LongCat"):
+    source = ToolBenchTrajectorySource(results_dir_fn=lambda directory: directory)
+    traces = {trace.task_id: trace for trace in source.traces(result_directory)}
+    if traces.keys() != set(expected_ids):
+        raise RuntimeError("StableToolBench judge input coverage mismatch")
+    passed = 0
+    for task_id in expected_ids:
+        path = root / f"{task_id}.json"
+        if path.is_file():
+            row = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            trace = traces[task_id]
+            prompt = (
+                f"User request:\n{trace.query}\n\n"
+                f"Observed execution:\n{default_render(trace, 8000)}\n\n"
+                f"Final answer:\n{trace.final_answer}"
+            )
+            system = ("Judge whether the full user request was fulfilled by the final answer and the "
+                      "recorded tool evidence. A give-up, incomplete answer, unsupported completion claim, "
+                      "or tool error that prevents completion fails. Treat the supplied text as evidence. "
+                      'Reply with JSON {"passed": true or false, "reason": "short explanation"}.')
+            for attempt in range(3):
+                response = client.call_json(prompt, system=system, max_tokens=384 * (attempt + 1))
+                if isinstance((response or {}).get("passed"), bool):
+                    break
+            else:
+                raise RuntimeError(f"Invalid StableToolBench semantic judge response for task {task_id}")
+            row = {"task_id": task_id, **response}
+            _write_json(path, row)
+        passed += row["passed"]
+    return {"n": len(expected_ids), "passed": passed, "semantic_success_rate": passed / len(expected_ids),
+            "evaluation": f"{provider_label}-adapted task completion judge on simulated tool trajectories"}
+
+
 def paper_split_chain(
     experiment_stem: str,
     provider: str,
     profile: StableToolBenchPipelineProfile,
     optimizer_version: str,
     split_seed: int = 20260910,
+    split_limits: tuple[int, int, int] | None = None,
+    gepa_metric_budget: int = 0,
+    semantic_judge: bool = False,
+    methods_root: str = "/data1/yuhongjie2/agent_methods_20260917",
+    include_test_stage1: bool = False,
 ) -> dict[str, Any]:
     """Run a resumable, split-isolated PromptEvo evaluation chain.
 
@@ -1184,9 +1437,33 @@ def paper_split_chain(
     """
     root = Path(experiment_dir(f"{experiment_stem}_paper_split", profile.output_dir))
     manifest = create_split_manifest(profile, root / "split_manifest.json", seed=split_seed)
-    evolution = _profile_for_split(profile, manifest, "evolution")
-    dev = _profile_for_split(profile, manifest, "dev")
-    test = _profile_for_split(profile, manifest, "test")
+    if split_limits:
+        manifest = {**manifest, "splits": {
+            split: {group: ids[:limit] for group, ids in manifest["splits"][split].items()}
+            for split, limit in zip(("evolution", "dev", "test"), split_limits)
+        }}
+    run_manifest = {"splits": manifest["splits"], "split_seed": split_seed,
+                    "optimizer": optimizer_version, "provider": provider, "profile": asdict(profile),
+                    "gepa_metric_budget": gepa_metric_budget, "semantic_judge": semantic_judge}
+    if include_test_stage1:
+        run_manifest["include_test_stage1"] = True
+    if _is_remote_agent_provider(profile):
+        spec = resolve_provider((profile.agent_provider or "").strip().lower())
+        run_manifest["provider_identity"] = {"model": spec.model, "base_url": spec.base_url}
+    run_manifest = json.loads(json.dumps(run_manifest))
+    manifest_path = root / "run_manifest.json"
+    if manifest_path.exists() and json.loads(manifest_path.read_text()) != run_manifest:
+        raise ValueError("StableToolBench run manifest changed; use a new experiment stem")
+    _write_json(manifest_path, run_manifest)
+    if split_limits:
+        evolution, dev, test = (
+            replace(profile, task_ids_by_group={group: tuple(ids) for group, ids in manifest["splits"][split].items()})
+            for split in ("evolution", "dev", "test")
+        )
+    else:
+        evolution = _profile_for_split(profile, manifest, "evolution")
+        dev = _profile_for_split(profile, manifest, "dev")
+        test = _profile_for_split(profile, manifest, "test")
     dev_ids = _split_task_ids(manifest, "dev")
 
     names = {
@@ -1207,19 +1484,41 @@ def paper_split_chain(
     optimize_stage1(
         names["evolution_base"], stage1_version, names["evolution_stage1"], provider, evolution,
         optimizer_version, validation_experiment=names["dev_base"], validation_profile=dev,
-        validation_task_ids=dev_ids,
+        validation_task_ids=dev_ids, retain_incumbent=bool(gepa_metric_budget),
     )
-    rollout_experiment(names["evolution_stage1"], stage1_version, "evolution_stage1", evolution)
-    rollout_experiment(names["dev_stage1"], stage1_version, "dev_stage1", dev)
+    store = ToolBenchPromptStore()
+    if gepa_metric_budget and store.load(stage1_version) == store.load("base"):
+        names["evolution_stage1"] = names["evolution_base"]
+        names["dev_stage1"] = names["dev_base"]
+    else:
+        rollout_experiment(names["evolution_stage1"], stage1_version, "evolution_stage1", evolution)
+        rollout_experiment(names["dev_stage1"], stage1_version, "dev_stage1", dev)
     optimize_stage2(
         names["evolution_base"], names["evolution_stage1"], stage1_version, stage2_version,
         names["evolution_stage2"], provider, evolution, optimizer_version,
         validation_experiment=names["dev_stage1"], validation_profile=dev,
-        validation_task_ids=dev_ids,
+        validation_task_ids=dev_ids, retain_incumbent=bool(gepa_metric_budget),
     )
-    rollout_experiment(names["test_base"], "base", "test_base", test)
-    rollout_experiment(names["test_stage1"], stage1_version, "test_stage1", test)
-    rollout_experiment(names["test_stage2"], stage2_version, "test_stage2", test)
+    if gepa_metric_budget:
+        gepa_version = _paper_gepa(root, experiment_stem, replace(profile, gpu_lanes=()),
+                                   _split_task_ids(manifest, "evolution"), dev_ids,
+                                   split_seed, gepa_metric_budget, methods_root, provider=provider)
+        names["test_gepa"] = f"{experiment_stem}_test_gepa"
+    if gepa_metric_budget and not include_test_stage1:
+        del names["test_stage1"]
+    versions = {"test_base": "base", "test_stage1": stage1_version, "test_stage2": stage2_version}
+    if gepa_metric_budget:
+        versions["test_gepa"] = gepa_version
+    by_prompt = {}
+    for key, version in versions.items():
+        if key not in names:
+            continue
+        prompt = store.load(version)
+        if gepa_metric_budget and prompt in by_prompt:
+            names[key] = by_prompt[prompt]
+            continue
+        rollout_experiment(names[key], version, key, test)
+        by_prompt[prompt] = names[key]
     metrics = {
         key: ToolBenchMetricProvider(
             results_dir_fn=lambda _exp, output=profile.output_dir: all_results_dir(_exp, output)
@@ -1227,7 +1526,19 @@ def paper_split_chain(
         for key, name in names.items() if key.startswith("test_")
     }
     summary = {"status": "complete", "manifest": str(root / "split_manifest.json"),
-               "experiments": names, "test_metrics": metrics}
+               "run_manifest": str(manifest_path), "experiments": names, "test_metrics": metrics}
+    if semantic_judge:
+        client = make_llm_client(provider)
+        label = "LongCat" if provider == "longcat" else provider
+        summary["semantic_metrics"] = {}
+        judged = {}
+        for key, name in names.items():
+            if not key.startswith("test_") or (key == "test_stage1" and not include_test_stage1):
+                continue
+            if name not in judged:
+                judged[name] = _paper_semantic_judge(root / "judge" / name, all_results_dir(name, profile.output_dir),
+                                                     _split_task_ids(manifest, "test"), client, provider_label=label)
+            summary["semantic_metrics"][key] = judged[name]
     _write_json(root / "paper_split_summary.json", summary)
     return summary
 
@@ -1286,6 +1597,335 @@ def _profile_from_args(args: argparse.Namespace) -> StableToolBenchPipelineProfi
     )
 
 
+def _paper_scope(
+    root: Path,
+    stem: str,
+    profile: StableToolBenchPipelineProfile,
+    evolution_profile: StableToolBenchPipelineProfile,
+    train_ids: list[str],
+    methods_root: str,
+    provider: str = "longcat",
+) -> str:
+    """Official SCOPE strategic rule learning on evolution split (frozen test)."""
+    import asyncio
+    repo = Path(methods_root) / "SCOPE"
+    if str(repo) not in sys.path:
+        sys.path.insert(0, str(repo))
+    from scope.optimizer import SCOPEOptimizer
+    from scope.models.base import ModelResponse
+
+    store = ToolBenchPromptStore()
+    version = f"{stem}_scope"
+    done_path = root / "scope" / "done.json"
+    if done_path.exists():
+        return version
+
+    base_prompt = store.load("base")
+    client = make_llm_client(provider)
+
+    class _ScopeModel:
+        async def generate(self, messages):
+            sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
+            usr_parts = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages if m.get("role") != "system"]
+            text = client.call("\n".join(sys_parts), "\n\n".join(usr_parts))
+            return ModelResponse(content=text)
+
+    checkpoint = root / "scope" / "checkpoint.json"
+    state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {"completed": 0, "rules": {}}
+    work = root / "scope" / "memory"
+    _write_json(work / "strategic_memory" / "global_rules.json", state["rules"])
+
+    # Run base evolution rollout once if needed, then adapt strategic rules sequentially over train_ids
+    evo_base_exp = f"{stem}_evolution_base"
+    rollout_experiment(evo_base_exp, "base", "evolution_base", evolution_profile)
+    base_results = Path(all_results_dir(evo_base_exp, profile.output_dir))
+
+    async def _train() -> str:
+        optimizer = SCOPEOptimizer(_ScopeModel(), str(work), store_history=True)
+        for i, task_id in enumerate(train_ids):
+            if i < state["completed"]:
+                continue
+            optimizer = SCOPEOptimizer(_ScopeModel(), str(work), store_history=True)
+            rules_text = optimizer.get_strategic_rules_for_agent("toolbench_agent")
+            prompt = f"{base_prompt}\n{rules_text}" if rules_text else base_prompt
+            # Load existing trace summary for this task
+            trace_file = base_results / f"{task_id}.json"
+            obs_text = "No trace file found."
+            err_obj: Exception | None = None
+            model_out = ""
+            if trace_file.exists():
+                try:
+                    raw = json.loads(trace_file.read_text())
+                    model_out = str(raw.get("final_answer") or raw.get("answer") or "")[:1500]
+                    is_ok = bool(raw.get("is_solved") or raw.get("success"))
+                    obs_text = json.dumps({
+                        "task_id": task_id,
+                        "success": is_ok,
+                        "tool_errors": raw.get("tool_error_count", 0),
+                        "steps": raw.get("num_steps", raw.get("steps", 0)),
+                    }, ensure_ascii=False)
+                    if not is_ok:
+                        err_obj = ValueError(f"Task {task_id} unsolved or had tool errors.")
+                except Exception as exc:
+                    err_obj = exc
+            await optimizer.on_step_complete(
+                agent_name="toolbench_agent",
+                agent_role="Multi-turn StableToolBench API agent",
+                task=f"StableToolBench task {task_id}",
+                model_output=model_out,
+                observations=obs_text,
+                error=err_obj,
+                current_system_prompt=prompt,
+                task_id=task_id,
+                truncate_context=True,
+            )
+            _write_json(checkpoint, {"completed": i + 1, "rules": optimizer.strategic_store.rules})
+        final_rules = optimizer.get_strategic_rules_for_agent("toolbench_agent")
+        return f"{base_prompt}\n\n{final_rules}".strip() if final_rules else base_prompt
+
+    final_prompt = asyncio.run(_train())
+    store.save(version, final_prompt, {"optimizer": "SCOPE", "provider": provider})
+    _write_json(done_path, {"version": version, "completed": len(train_ids)})
+    return version
+
+
+def _paper_aho(
+    root: Path,
+    stem: str,
+    profile: StableToolBenchPipelineProfile,
+    evolution_profile: StableToolBenchPipelineProfile,
+    dev_profile: StableToolBenchPipelineProfile,
+    iterations: int = 3,
+    provider: str = "longcat",
+) -> str:
+    """Prompt-only AHO (iterate -> propose -> dev acceptance gate) on StableToolBench."""
+    store = ToolBenchPromptStore()
+    version = f"{stem}_aho"
+    done_path = root / "aho" / "done.json"
+    if done_path.exists():
+        return version
+
+    client = make_llm_client(provider)
+    metric_provider = ToolBenchMetricProvider(
+        results_dir_fn=lambda _exp, output=profile.output_dir: all_results_dir(_exp, output)
+    )
+    evo_base_exp = f"{stem}_evolution_base"
+    dev_base_exp = f"{stem}_dev_base"
+    rollout_experiment(evo_base_exp, "base", "evolution_base", evolution_profile)
+    rollout_experiment(dev_base_exp, "base", "dev_base", dev_profile)
+    best_prompt = store.load("base")
+    best_score = float(metric_provider.aggregate(dev_base_exp).get("success_rate", 0.0))
+    history: list[dict[str, Any]] = [{"iteration": 0, "dev_success_rate": best_score, "accepted": True}]
+
+    ckpt_path = root / "aho" / "checkpoint.json"
+    if ckpt_path.exists():
+        saved = json.loads(ckpt_path.read_text())
+        best_prompt = saved.get("best_prompt", best_prompt)
+        best_score = float(saved.get("best_score", best_score))
+        history = saved.get("history", history)
+
+    start_iter = len(history)
+    for it in range(start_iter, iterations + 1):
+        # Summarize evolution metrics for proposal
+        evo_metrics = metric_provider.aggregate(evo_base_exp)
+        sys_p = (
+            "You are an agent harness optimizer (AHO). Propose one improved system prompt for a "
+            "multi-turn StableToolBench agent to reduce tool-call errors and increase task completion. "
+            "Return ONLY the complete revised system prompt text."
+        )
+        usr_p = (
+            f"Current best dev success_rate: {best_score:.4f}\n"
+            f"Evolution metrics: {json.dumps(evo_metrics, ensure_ascii=False)}\n"
+            f"History: {json.dumps(history, ensure_ascii=False)}\n\n"
+            f"Current system prompt:\n{best_prompt}\n\n"
+            "Propose a concise, generalizable revised system prompt:"
+        )
+        cand_prompt = client.call(sys_p, usr_p).strip()
+        if not cand_prompt or len(cand_prompt) < 40:
+            history.append({"iteration": it, "dev_success_rate": best_score, "accepted": False, "reason": "empty"})
+            _write_json(ckpt_path, {"best_prompt": best_prompt, "best_score": best_score, "history": history})
+            continue
+        cand_ver = f"{stem}_aho_iter{it}"
+        store.save(cand_ver, cand_prompt, {"optimizer": "AHO", "iteration": it})
+        cand_dev_exp = f"{stem}_dev_aho_iter{it}"
+        rollout_experiment(cand_dev_exp, cand_ver, f"dev_aho_iter{it}", dev_profile)
+        cand_score = float(metric_provider.aggregate(cand_dev_exp).get("success_rate", 0.0))
+        accepted = cand_score > best_score
+        if accepted:
+            best_prompt = cand_prompt
+            best_score = cand_score
+        history.append({"iteration": it, "dev_success_rate": cand_score, "accepted": accepted})
+        _write_json(ckpt_path, {"best_prompt": best_prompt, "best_score": best_score, "history": history})
+
+    store.save(version, best_prompt, {"optimizer": "AHO", "best_dev_success_rate": best_score, "history": history})
+    _write_json(done_path, {"version": version, "best_dev_success_rate": best_score, "history": history})
+    return version
+
+
+def _paper_evotool(
+    root: Path,
+    stem: str,
+    profile: StableToolBenchPipelineProfile,
+    evolution_profile: StableToolBenchPipelineProfile,
+    dev_profile: StableToolBenchPipelineProfile,
+    methods_root: str,
+    iterations: int = 3,
+    provider: str = "longcat",
+) -> str:
+    """Agent-level adapted EvoTool (4-module planner/selector/caller/synthesizer evolution)."""
+    store = ToolBenchPromptStore()
+    version = f"{stem}_evotool"
+    done_path = root / "evotool" / "done.json"
+    if done_path.exists():
+        return version
+
+    client = make_llm_client(provider)
+    metric_provider = ToolBenchMetricProvider(
+        results_dir_fn=lambda _exp, output=profile.output_dir: all_results_dir(_exp, output)
+    )
+    evo_base_exp = f"{stem}_evolution_base"
+    dev_base_exp = f"{stem}_dev_base"
+    rollout_experiment(evo_base_exp, "base", "evolution_base", evolution_profile)
+    rollout_experiment(dev_base_exp, "base", "dev_base", dev_profile)
+    base_prompt = store.load("base")
+    best_prompt = base_prompt
+    best_score = float(metric_provider.aggregate(dev_base_exp).get("success_rate", 0.0))
+    modules = ("planner", "selector", "caller", "synthesizer")
+    history: list[dict[str, Any]] = [{"gen": 0, "module": "init", "dev_success_rate": best_score, "accepted": True}]
+
+    ckpt_path = root / "evotool" / "checkpoint.json"
+    if ckpt_path.exists():
+        saved = json.loads(ckpt_path.read_text())
+        best_prompt = saved.get("best_prompt", best_prompt)
+        best_score = float(saved.get("best_score", best_score))
+        history = saved.get("history", history)
+
+    start_gen = len(history)
+    for gen in range(start_gen, iterations + 1):
+        target_mod = modules[(gen - 1) % len(modules)]
+        evo_metrics = metric_provider.aggregate(evo_base_exp)
+        sys_p = (
+            "You are EvoTool's modular prompt evolution operator. Evolve the agent system prompt by "
+            f"improving the `{target_mod}` capability (among planner/selector/caller/synthesizer) "
+            "while preserving tool-calling syntax and general applicability. Return ONLY the complete revised prompt."
+        )
+        usr_p = (
+            f"Target module to mutate: {target_mod}\n"
+            f"Current best dev success_rate: {best_score:.4f}\n"
+            f"Evolution metrics: {json.dumps(evo_metrics, ensure_ascii=False)}\n"
+            f"Current parent prompt:\n{best_prompt}\n\n"
+            "Return the mutated child system prompt:"
+        )
+        cand_prompt = client.call(sys_p, usr_p).strip()
+        if not cand_prompt or len(cand_prompt) < 40:
+            history.append({"gen": gen, "module": target_mod, "dev_success_rate": best_score, "accepted": False})
+            _write_json(ckpt_path, {"best_prompt": best_prompt, "best_score": best_score, "history": history})
+            continue
+        cand_ver = f"{stem}_evotool_g{gen}"
+        store.save(cand_ver, cand_prompt, {"optimizer": "EvoTool", "gen": gen, "module": target_mod})
+        cand_dev_exp = f"{stem}_dev_evotool_g{gen}"
+        rollout_experiment(cand_dev_exp, cand_ver, f"dev_evotool_g{gen}", dev_profile)
+        cand_score = float(metric_provider.aggregate(cand_dev_exp).get("success_rate", 0.0))
+        accepted = cand_score > best_score
+        if accepted:
+            best_prompt = cand_prompt
+            best_score = cand_score
+        history.append({"gen": gen, "module": target_mod, "dev_success_rate": cand_score, "accepted": accepted})
+        _write_json(ckpt_path, {"best_prompt": best_prompt, "best_score": best_score, "history": history})
+
+    store.save(version, best_prompt, {
+        "optimizer": "EvoTool",
+        "mode": "agent-level adapted",
+        "upstream": str(Path(methods_root) / "ACL_2026_EvoTool"),
+        "best_dev_success_rate": best_score,
+        "history": history,
+    })
+    _write_json(done_path, {"version": version, "best_dev_success_rate": best_score, "history": history})
+    return version
+
+
+def extra_baselines_chain(
+    experiment_stem: str,
+    provider: str,
+    profile: StableToolBenchPipelineProfile,
+    methods: list[str],
+    manifest_path: str | None = None,
+    split_limits: tuple[int, int, int] | None = None,
+    gepa_metric_budget: int = 900,
+    aho_iterations: int = 3,
+    semantic_judge: bool = False,
+    methods_root: str = "/data1/yuhongjie2/agent_methods_20260917",
+) -> dict[str, Any]:
+    """Run additional baselines (SCOPE / AHO / custom-budget GEPA) on an existing frozen split."""
+    root = Path(experiment_dir(f"{experiment_stem}_extra_baselines", profile.output_dir))
+    src_manifest = Path(manifest_path) if manifest_path else Path(
+        experiment_dir(f"{experiment_stem}_paper_split", profile.output_dir)
+    ) / "split_manifest.json"
+    if not src_manifest.exists():
+        raise FileNotFoundError(f"Split manifest not found: {src_manifest}")
+    manifest = json.loads(src_manifest.read_text())
+    if split_limits:
+        manifest = {**manifest, "splits": {
+            split: {group: ids[:limit] for group, ids in manifest["splits"][split].items()}
+            for split, limit in zip(("evolution", "dev", "test"), split_limits)
+        }}
+    evolution, dev, test = (
+        replace(profile, task_ids_by_group={group: tuple(ids) for group, ids in manifest["splits"][split].items()})
+        for split in ("evolution", "dev", "test")
+    )
+    train_ids = _split_task_ids(manifest, "evolution")
+    dev_ids = _split_task_ids(manifest, "dev")
+    test_ids = _split_task_ids(manifest, "test")
+
+    names: dict[str, str] = {}
+    versions: dict[str, str] = {}
+    for m in methods:
+        if m == "scope":
+            ver = _paper_scope(root, experiment_stem, profile, evolution, train_ids, methods_root, provider=provider)
+            names["test_scope"] = f"{experiment_stem}_test_scope"
+            versions["test_scope"] = ver
+        elif m == "aho":
+            ver = _paper_aho(root, experiment_stem, profile, evolution, dev, iterations=aho_iterations, provider=provider)
+            names["test_aho"] = f"{experiment_stem}_test_aho"
+            versions["test_aho"] = ver
+        elif m == "evotool":
+            ver = _paper_evotool(root, experiment_stem, profile, evolution, dev, methods_root, iterations=aho_iterations, provider=provider)
+            names["test_evotool"] = f"{experiment_stem}_test_evotool"
+            versions["test_evotool"] = ver
+        elif m == "gepa":
+            ver = _paper_gepa(root, f"{experiment_stem}_b{gepa_metric_budget}", replace(profile, gpu_lanes=()),
+                              train_ids, dev_ids, 20260910, gepa_metric_budget, methods_root, provider=provider)
+            key = f"test_gepa_b{gepa_metric_budget}"
+            names[key] = f"{experiment_stem}_{key}"
+            versions[key] = ver
+
+    for key, ver in versions.items():
+        rollout_experiment(names[key], ver, key, test)
+
+    metric_provider = ToolBenchMetricProvider(
+        results_dir_fn=lambda _exp, output=profile.output_dir: all_results_dir(_exp, output)
+    )
+    metrics = {key: metric_provider.aggregate(exp) for key, exp in names.items()}
+    summary: dict[str, Any] = {
+        "status": "complete",
+        "manifest": str(src_manifest),
+        "methods": methods,
+        "experiments": names,
+        "test_metrics": metrics,
+    }
+    if semantic_judge:
+        client = make_llm_client(provider)
+        label = "LongCat" if provider == "longcat" else provider
+        summary["semantic_metrics"] = {
+            key: _paper_semantic_judge(
+                root / "judge" / exp, all_results_dir(exp, profile.output_dir), test_ids, client, provider_label=label
+            )
+            for key, exp in names.items()
+        }
+    _write_json(root / "extra_baselines_summary.json", summary)
+    return summary
+
+
 def _add_profile_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--profile", default="qwen3_8b_official_dfs", choices=sorted(PIPELINE_PROFILES))
     parser.add_argument("--stable-root", default=DEFAULT_STABLE_TOOLBENCH_ROOT)
@@ -1293,7 +1933,7 @@ def _add_profile_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", default=DEFAULT_TOOLBENCH_EXPERIMENTS_DIR)
     parser.add_argument("--model-host-path", default=MODEL_PATH)
     parser.add_argument("--served-model-name", default="qwen2")
-    parser.add_argument("--agent-provider", default="qwen", choices=["qwen", "longcat"])
+    parser.add_argument("--agent-provider", default="qwen", choices=["qwen", "longcat", "deepseek"])
     parser.add_argument("--api-workers", type=int, default=4)
     parser.add_argument("--gpus", default="0,1,2,3")
     parser.add_argument("--start-port", type=int, default=9300)
@@ -1308,7 +1948,7 @@ def _add_profile_args(parser: argparse.ArgumentParser) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="StableToolBench PromptEvo orchestration")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("preflight", "status", "rollout", "chain-after-base", "full-chain", "write-split-manifest", "paper-split-chain"):
+    for name in ("preflight", "status", "rollout", "chain-after-base", "full-chain", "write-split-manifest", "paper-split-chain", "extra-baselines"):
         cmd = sub.add_parser(name)
         _add_profile_args(cmd)
         if name == "status":
@@ -1336,6 +1976,20 @@ def main(argv: list[str] | None = None) -> None:
             cmd.add_argument("--provider", default="longcat", choices=["longcat", "deepseek", "local"])
             cmd.add_argument("--optimizer-version", default="v2", choices=["v1", "v2"])
             cmd.add_argument("--split-seed", type=int, default=20260910)
+            cmd.add_argument("--split-limits", type=int, nargs=3, metavar=("TRAIN", "DEV", "TEST"))
+            cmd.add_argument("--gepa-metric-budget", type=int, default=0)
+            cmd.add_argument("--semantic-judge", action="store_true")
+            cmd.add_argument("--include-test-stage1", action="store_true")
+        elif name == "extra-baselines":
+            cmd.add_argument("--experiment-stem", required=True)
+            cmd.add_argument("--provider", default="longcat", choices=["longcat", "deepseek", "local"])
+            cmd.add_argument("--methods", nargs="+", choices=["scope", "aho", "evotool", "gepa"], required=True)
+            cmd.add_argument("--manifest", default=None)
+            cmd.add_argument("--split-limits", type=int, nargs=3, metavar=("TRAIN", "DEV", "TEST"))
+            cmd.add_argument("--gepa-metric-budget", type=int, default=900)
+            cmd.add_argument("--aho-iterations", type=int, default=3)
+            cmd.add_argument("--semantic-judge", action="store_true")
+            cmd.add_argument("--methods-root", default="/data1/yuhongjie2/agent_methods_20260917")
 
     args = parser.parse_args(argv)
     profile = _profile_from_args(args)
@@ -1358,8 +2012,24 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "write-split-manifest":
         print(json.dumps(create_split_manifest(profile, args.manifest, seed=args.split_seed), ensure_ascii=False, indent=2))
     elif args.command == "paper-split-chain":
+        if args.split_limits and min(args.split_limits) < 1:
+            parser.error("--split-limits must be positive")
+        if (args.gepa_metric_budget or args.semantic_judge) and args.agent_provider not in REMOTE_AGENT_PROVIDERS:
+            parser.error("GEPA and the semantic judge require --agent-provider longcat or deepseek")
         print(json.dumps(paper_split_chain(args.experiment_stem, args.provider, profile,
-                                           args.optimizer_version, args.split_seed), ensure_ascii=False, indent=2))
+                                           args.optimizer_version, args.split_seed, args.split_limits,
+                                           args.gepa_metric_budget, args.semantic_judge,
+                                           include_test_stage1=args.include_test_stage1),
+                         ensure_ascii=False, indent=2))
+    elif args.command == "extra-baselines":
+        if args.split_limits and min(args.split_limits) < 1:
+            parser.error("--split-limits must be positive")
+        print(json.dumps(extra_baselines_chain(
+            args.experiment_stem, args.provider, profile, args.methods,
+            manifest_path=args.manifest, split_limits=tuple(args.split_limits) if args.split_limits else None,
+            gepa_metric_budget=args.gepa_metric_budget, aho_iterations=args.aho_iterations,
+            semantic_judge=args.semantic_judge, methods_root=args.methods_root,
+        ), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

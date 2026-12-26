@@ -46,14 +46,13 @@ def grouped_split(samples, seed):
 class Comparison:
     def __init__(self, args):
         self.args = args
-        self.root = Path(args.output_dir) / args.group
-        self.root.mkdir(parents=True, exist_ok=True)
         self.runner = APIBankRolloutRunner(data_dir=args.data_dir, api_bank_root=args.api_bank_root)
         self.samples = {s["task_id"]: s for s in self.runner.iter_samples()}
         self.splits = grouped_split(list(self.samples.values()), args.seed)
         self.base = API_BANK_SYSTEM_PROMPT.strip()
+        self.provider = (getattr(args, "provider", None) or "longcat").strip().lower()
         self.manifest = {
-            "schema": 1, "seed": args.seed, "provider": "longcat",
+            "schema": 1, "seed": args.seed, "provider": self.provider,
             "data_sha256": digest(self.samples), "base_prompt": self.base,
             "splits": self.splits, "actor_max_tokens": 256,
             "optimizer_max_tokens": 4096, "gepa_metric_budget": args.metric_budget,
@@ -72,13 +71,23 @@ class Comparison:
                 else "aggregate_legacy_v1"
             ),
         }
+        if getattr(args, "held_out_only", False):
+            self.manifest.update(
+                evaluation_scope="held_out_only",
+                promptevo_stage1_candidates=args.promptevo_stage1_candidates,
+                promptevo_stage2_candidates=args.promptevo_stage2_candidates,
+            )
+        if getattr(args, "optimization_seed", None) is not None:
+            self.manifest["optimization_seed"] = args.optimization_seed
+        self.root = Path(args.output_dir) / args.group
+        self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / "manifest.json"
         if path.exists() and json.loads(path.read_text()) != self.manifest:
             raise ValueError("Manifest changed; use a new comparison group")
         save(path, self.manifest)
         from terrabox.agent.llm_provider import make_llm_client
-        self.client = make_llm_client("longcat")
-        identity = dict(provider="longcat", model=self.client.spec.model, api_base=self.client.spec.base_url)
+        self.client = make_llm_client(self.provider)
+        identity = dict(provider=self.provider, model=self.client.spec.model, api_base=self.client.spec.base_url)
         identity_path = self.root / "provider.json"
         if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
             raise ValueError("Provider identity changed; use a new group")
@@ -110,7 +119,9 @@ class Comparison:
             raise
         save(path, dict(system=system, prompt=prompt, max_tokens=max_tokens, response=response,
                        usage=dict(input_tokens=client.cost.in_hit + client.cost.in_miss,
-                                  output_tokens=client.cost.out, calls=client.cost.calls)))
+                                  in_hit=client.cost.in_hit, in_miss=client.cost.in_miss,
+                                  output_tokens=client.cost.out, calls=client.cost.calls,
+                                  usd=round(client.cost.usd, 8))))
         return response
 
     def messages(self, messages, max_tokens=4096):
@@ -152,7 +163,8 @@ class Comparison:
         result["exact_call_accuracy"] = result["correct"] / result["n"]
         save(self.root / self.method / "test_results.json", rows)
         save(self.root / self.method / "summary.json", result)
-        self.full_evaluation(prompt)
+        if not getattr(self.args, "held_out_only", False):
+            self.full_evaluation(prompt)
         self.state("complete", **{k: v for k, v in result.items() if k != "status"})
 
     def full_evaluation(self, prompt):
@@ -199,7 +211,8 @@ class Comparison:
         return repo
 
     def gepa(self):
-        repo = self.provenance("gepa", "gepa", "Official GEPA search; custom API-Bank adapter and LongCat transport")
+        transport = "LongCat" if getattr(self, "provider", "longcat") == "longcat" else getattr(self, "provider", "longcat")
+        repo = self.provenance("gepa", "gepa", f"Official GEPA search; custom API-Bank adapter and {transport} transport")
         sys.path.insert(0, str(repo / "src"))
         import gepa
         from gepa.core.adapter import EvaluationBatch
@@ -225,7 +238,8 @@ class Comparison:
             trainset=self.splits["train"], valset=self.splits["dev"], adapter=Adapter(),
             reflection_lm=self.messages, max_metric_calls=self.args.metric_budget,
             reflection_minibatch_size=3, run_dir=str(self.root / "gepa" / "search"),
-            seed=self.args.seed, raise_on_exception=True, display_progress_bar=False)
+            seed=(getattr(self.args, "optimization_seed", None) or self.args.seed),
+            raise_on_exception=True, display_progress_bar=False)
         save(self.root / "gepa" / "selection.json", dict(best_idx=result.best_idx,
              scores=result.val_aggregate_scores, candidates=result.candidates,
              feedback_boundary="Metric selection uses train/dev labels; reflection gets observable context only"))
@@ -447,17 +461,26 @@ class Comparison:
         from src.policy.agent import Episode, Step
         return modules, Episode, Step
 
-    def promptevo(self):
+    def promptevo(self, ablation=""):
         from types import SimpleNamespace
+        from terrabox.agent.llm_provider import RemoteChatClient
         from .pipeline import _stage1, _stage2
         from .metrics import APIBankMetricProvider
         from .traces import APIBankTrajectorySource
         from .prompts import APIBankPromptStore
         from .files import _write_jsonl
         outer = self
-        root = self.root / "promptevo" / "search"
-        save(self.root / "promptevo" / "provenance.json", dict(
-            source="Terrabox PromptEvo", optimizer_version="v2", proposal_format="patch",
+        directory = self.root / self.method
+        root = directory / "search"
+        if ablation and (self.args.promptevo_protocol_mode != "conditional"
+                         or self.args.promptevo_patch_composition != "whole"):
+            raise ValueError("These ablations require the conditional/whole control")
+        if ablation and not (self.root / "promptevo" / "summary.json").is_file():
+            raise ValueError("Complete the PromptEvo control before its ablations")
+        save(directory / "provenance.json", dict(
+            source="Terrabox PromptEvo", optimizer_version="v2",
+            proposal_format="prompt" if ablation == "rewrite" else "patch",
+            ablation=ablation or None,
             stage1_candidates=getattr(self.args, "promptevo_stage1_candidates", 3),
             stage2_candidates=getattr(self.args, "promptevo_stage2_candidates", 3),
             dev_task_ids=self.splits["dev"],
@@ -472,6 +495,17 @@ class Comparison:
                      "atomic_pairwise composition searches typed patch subsets and records lineage; "
                      "conditional mode preserves trigger/scope and accepts paired non-regressing gains"))
         store = APIBankPromptStore(versions_dir=str(root / "versions"))
+
+        class OptimizerClient(RemoteChatClient):
+            def call(self, prompt, system=None, max_tokens=4096, **kwargs):
+                before = (self.cost.in_hit + self.cost.in_miss, self.cost.out, self.cost.calls)
+                try:
+                    return super().call(prompt, system=system, max_tokens=max_tokens, **kwargs)
+                finally:
+                    input_tokens, output_tokens, calls = self.cost.in_hit + self.cost.in_miss, self.cost.out, self.cost.calls
+                    with (directory / "optimizer_usage.jsonl").open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(dict(input_tokens=input_tokens - before[0],
+                            output_tokens=output_tokens - before[1], calls=calls - before[2])) + "\n")
 
         class Runner:
             def run(self, prompt, task_ids, experiment):
@@ -499,7 +533,7 @@ class Comparison:
         source = APIBankTrajectorySource(**paths)
         metrics = APIBankMetricProvider(**paths, api_bank_root=self.args.api_bank_root)
         runner = Runner()
-        args = SimpleNamespace(group="stages", output_dir=str(root), provider="longcat",
+        args = SimpleNamespace(group="stages", output_dir=str(root), provider=getattr(self, "provider", "longcat"),
             optimizer_version="v2", optimizer_max_tokens=4096,
             stage1_candidates=getattr(self.args, "promptevo_stage1_candidates", 3),
             stage2_candidates=getattr(self.args, "promptevo_stage2_candidates", 3),
@@ -507,19 +541,34 @@ class Comparison:
             task_profile=getattr(self.args, "promptevo_task_profile", "generic"),
             patch_composition=getattr(self.args, "promptevo_patch_composition", "whole"),
             protocol_mode=getattr(self.args, "promptevo_protocol_mode", "legacy"),
+            ablation=ablation, optimizer_client=OptimizerClient(self.client.spec),
             comparison_dev_ids=self.splits["dev"], comparison_dev_base="dev_base",
             comparison_dev_stage1="dev_stage1")
-        runner.run(self.base, self.splits["train"], "stages/base")
+        train_ids = list(self.splits["train"])
+        optimization_seed = getattr(self.args, "optimization_seed", None)
+        if optimization_seed is not None:
+            random.Random(optimization_seed).shuffle(train_ids)
+        runner.run(self.base, train_ids, "stages/base")
         runner.run(self.base, self.splits["dev"], "dev_base")
+        if ablation and ablation != "rewrite":
+            relative = Path("stages/optimization/stage1_candidates.json")
+            control_cache = self.root / "promptevo" / "search" / relative
+            if not (root / relative).exists():
+                if control_cache.is_file():
+                    save(root / relative, json.loads(control_cache.read_text()))
+                else:
+                    save(root / relative, dict(version="stage1", optimizer_version="v2",
+                                               proposal_format="patch", proposals=[]))
+            args.reuse_stage1_candidates = True
         _stage1(args, store, runner, source, metrics, "stage1")
         first = store.load("stage1")
-        runner.run(first, self.splits["train"], "stages/stage1")
+        runner.run(first, train_ids, "stages/stage1")
         runner.run(first, self.splits["dev"], "dev_stage1")
         _stage2(args, store, runner, source, metrics, "stage1", "stage2")
         # Both prompts are frozen before either stage touches test.
         second = store.load("stage2")
-        save(self.root / "promptevo" / "stage_prompts.json", dict(stage1=first, stage2=second))
-        save(self.root / "promptevo" / "stage1_test_results.json", self.evaluate(first, self.splits["test"]))
+        save(directory / "stage_prompts.json", dict(stage1=first, stage2=second))
+        save(directory / "stage1_test_results.json", self.evaluate(first, self.splits["test"]))
         return second
 
     def evotool_client(self, max_tokens=4096):
@@ -631,7 +680,8 @@ def run_comparison(args):
         for method in args.methods:
             comparison.method = method
             if ((comparison.root / method / "summary.json").exists()
-                    and (comparison.root / method / "full_set_summary.json").exists()):
+                    and (getattr(args, "held_out_only", False)
+                         or (comparison.root / method / "full_set_summary.json").exists())):
                 continue
             (comparison.root / method / "provider_error.json").unlink(missing_ok=True)
             comparison.state("running", phase="optimization")
@@ -639,6 +689,8 @@ def run_comparison(args):
                 selected = comparison.root / method / "selected_prompt.json"
                 if selected.exists():
                     prompt = json.loads(selected.read_text())["prompt"]
+                elif method.startswith("promptevo_"):
+                    prompt = comparison.promptevo(method.removeprefix("promptevo_"))
                 else:
                     prompt = comparison.base if method == "base" else getattr(comparison, method)()
                 comparison.finish(prompt)

@@ -4,6 +4,51 @@
 
 > 本模块训练的是纯文本 Agent 模型，不是 VL。旧 Qwen3-8B 记录及 `scripts/train/train_sft.py` 的 VL 训练是不同实验线，不要混作当前 Qwen2.5-3B 默认流程。
 
+## 2026-12-12 当前进度
+
+北京时间 02:28 核对，后续运行会继续更新结果文件。
+
+- 对齐后的 LoRA SFT 已完成 1,162/1,162 条 OEA test 真实工具链评测，1149 条 completed、13 条 failed。Set-F1 0.6353、MultiSet-F1 0.6162、exact 37.01%、GIS F1 88.26%、runner success 79.43%。DeepSeek judge 已完成，answer accuracy 20.50%，生成／展示类 142 条为 43.662%，模型为 `deepseek-v4-flash`，成本约 $0.0484。结果 flag 中上下文溢出与 OOM 均为零，原始 observation 仍存在 OSM TLS、网络与 timeout 错误，故障归因需复核原始轨迹。
+- PiSSA 已完成 1727/1727 步训练并导出，最终验证 loss 为 0.03581526。全量 eval 已保存 685/1162 条，GPU lane 509/509、no-GPU lane 176/653，仍在推进。
+- DoRA 在 GPU 2 训练至 1500/1727，日志预计剩余 3h46m35s，最终验证、保存和导出另需时间。两种方法共享 current-harness 数据、23 工具 schema、SFT system prompt、rank 8 和 1 epoch。
+- 自动衔接 watcher 运行于 tmux `dora_pissa_eval_watch_20261211`，脚本为 `tmp/agent_rl_runs/sft/watch_dora_pissa_eval_20261211.sh`。次序为 PiSSA eval、覆盖核验及 DeepSeek judge，再接 DoRA 导出、eval、judge 与资源清理。它当前覆盖 DoRA/PiSSA 评测链路，SALC 训练还需完成单独验收与衔接。
+- 评测保持相同 system prompt、native 工具协议、24,576 context、15 轮和完整 OEA task 列表。本地 vLLM 的 GPU 与 no-GPU lane 均显式使用 `--workers 1`。此前 no-GPU workers=2 导致启动退出，现已修复并 resume，既有 509 条 GPU 结果保留。
+- 评测 agent/VLM/其余感知工具分别钉到 GPU 0/3/1，DoRA 训练使用 GPU 2。结果、轨迹、统计和判分位于 `tmp/agent_rl_runs/sft/qwen25_3b_current_harness_{pissa,dora}_20261211/`。PiSSA 使用 Swift 生成的 `converted/default` adapter 合并到原始 base。多 lane 运行中，累计进度以 `results/` 实际文件数和各 lane 日志为准，单 lane 的 `run_status.json` 只反映该分流。
+
+## 2026-12-08 current-harness SFT 运行记录（已判定需重做）
+
+旧 `qwen25_3b_current_harness_sft_swift_coldstart_20260916` 准备流程有两处评估隔离/训练协议问题：训练 JSONL 丢弃了原始 `tool_catalog`，Swift 输入只有 `messages`，因此模型没有在训练输入中看到 23 个工具 schema；训练验证文件则来自 OEA test split。旧流程的低指标不能直接归因为模型能力。
+
+新的正式训练使用 `data/oea_current_harness_sft/train.jsonl`，从 train split 内按 seed 42 划分 5% 验证集。每条 Swift 样本同时保留 `messages` 和 23 个 OpenAI function tool schemas，工具调用名保持与 current harness 一致的 `function_name`。Swift `qwen2_5` 模板再把 schema 与消息渲染为 Hermes `<tool_call>` 格式，训练目标与 vLLM `hermes` parser 可解析的调用协议对应。OEA test split 不参与训练期验证。
+
+运行 `qwen25_3b_current_harness_schema_sft_20261208` 已完成训练，但在后续 harness 审计中发现首轮消息错位，因此不能作为正式 SFT 起点：
+
+- 准备数据：`tmp/agent_rl_runs/sft/qwen25_3b_current_harness_schema_sft_20261208/data/`，训练 13,810 条，train-only 验证 727 条。
+- 长度：Qwen2.5-3B tokenizer 按消息和 23 个工具 schema 统计，p99 约 6,906 tokens。为避免单卡 3090 承担 16K 上下文，唯一 14,147-token 样本（`oea_train_13477`，含 253 项距离列表 observation）被单独排除，并记录在 `data/manifest.json`；不依赖 Swift 静默删样本。剩余样本最大 10,618，训练显式使用 `max_length=12288`。
+- 训练：ms-swift LoRA，GPU 2 单卡，1 epoch，batch 1、梯度累积 8、gradient checkpointing 默认启用、关闭 packing，每 500 step 保存并做验证。训练输出、checkpoint 和日志放在 `tmp/agent_rl_runs/sft/qwen25_3b_current_harness_schema_sft_20261208/`。
+- 本运行虽已导出 merged HF，但因训练样本保留重复的 `user → assistant 计划 → user` 前导轮次，不能用其评测表现判断 SFT 能力；后续检查还发现原评测漏传 skip 覆盖参数，只跑了不完整子集。
+- 旧 tmux `qwen25_sft_posteval_watch_20261208` 与目录中的 `oea_test_eval/` 仅作故障诊断记录。目录里的 15 条已完成轨迹全部无工具调用，不得计入正式指标；正式重跑使用全新 experiment/result 目录，不使用 `--resume` 续接旧数据。
+
+### 2026-12-09 事后 harness 核查
+
+`qwen25_3b_current_harness_schema_sft_20261208` 的现有 checkpoint 和已启动评测不能作为正式 SFT 结果。训练消息首个工具调用前有 `user → assistant 计划 → user` 的重复输入结构，导致模型学到计划文本后等待第二次提问；标准 harness 只给一次用户问题。数据适配器已增加严格匹配重复问题后的首轮规范化，但必须重新生成训练集并重新训练，该修复尚未进入现有 checkpoint。
+
+历史 ExperienceEvo v4-clean 与 matched Base 的真实 OEA rollout 使用同一份 1,590 字符 system prompt（与当前 SFT 数据内 prompt 完全一致），Qwen/LongCat agent 均走 `standard` ReAct、23 个 OpenEarth 工具、`max-iterations=15`、上下文 24,576、最大生成 4,096。v4-clean 运行记录为 `tmp/trajectories/experience_evo_v4_clean_oea_train2000_longcat_eval_dockerfixed_20260816/standard/report.json`，matched Base 为 `tmp/trajectories/longcat_base_matched_v4clean_dockerfixed_20260818/standard/report.json`。重训后的 SFT 与 Base 配对评测应将训练 prompt 原样用于两者，并在 manifest 中记录 prompt 文件和 SHA-256，避免一边使用当前代码内扩展后的 prompt、一边使用训练 prompt。
+
+全量复现必须使用 `data/oea_full_sft/openearth_test_tasks.json` 共 1,162 条任务，并显式传入 `--no-skip-mock --no-skip-bing --no-skip-osm --no-skip-vlm --no-skip-changeos`。按 `--gpu-class gpu --workers 1` 与 `--gpu-class nogpu --workers 1` 分两条 lane，共用同一干净结果目录，第二条及续跑时加 `--resume`。本地 agent LLM 两条 lane 均使用单 worker，外部 API agent 的 no-GPU lane 可按限流情况使用 2–4 workers。这些 flag 默认跳过对应任务类别，漏传会静默缩小评测范围。
+
+2026-12-09 的旧评测目录 `tmp/agent_rl_runs/sft/qwen25_3b_current_harness_schema_sft_20261208/oea_test_eval/` 仅包含被默认过滤后的不完整诊断结果，已观察到的记录均为零工具调用。此前 15 条轨迹不能纳入正式汇总，也不能作为模型能力结论；正式评测必须使用新目录，避免 `--resume` 读入这些结果。旧目录的 `run_status.json` 可能保留过时的 running 状态，应以活动进程和实际结果文件为准。
+
+修正后的流程见 `Qwen3B_CurrentHarness_SFT_冷启动流程_20260916.md` 的 2026-12-09 复核段。数据入口为 `prepare-current-harness-swift-data`，训练入口仍为 `train-swift`。正式启动前需要重新生成数据、确认 manifest 中规范化条数与 prompt hash、完成实际 tokenizer 长度预检，并以小批任务验证 native tool calls 后再启动全量评测。
+
+### 2026-12-09 修正数据重训（历史启动记录）
+
+已按上述 harness 复核重新生成数据并启动 `qwen25_3b_current_harness_aligned_sft_20261209`。训练源为 `data/oea_full_sft/openearth/train.jsonl`，首轮重复计划已按严格 user 文本匹配规则规范化；显式排除超长样本 `oea_train_13477` 后，训练集 13,810 条、train-only 验证集 727 条。两份数据均保留 23 个工具 schema，并携带与 v4-clean / matched Base 相同的 1,590 字符 system prompt（SHA-256 `7a77b11fd151d0ca30a9fe04341b161fe5c4135fc843d5586c327f0a59f19d03`）；实际 tokenizer 长度预检无超长样本，训练最大 10,497 tokens，故配置 `max_length=12288`。
+
+训练使用 ms-swift LoRA、单卡 GPU 2、bf16、rank 8、1 epoch、batch 1、gradient accumulation 8、关闭 packing，每 500 step 保存与验证。数据、日志和 checkpoint 位于 `tmp/agent_rl_runs/sft/qwen25_3b_current_harness_aligned_sft_20261209/`。本段随后记录的 2026-12-09 35/1,727 step 是当时的启动快照，当前完成情况以上方 2026-12-12 进度为准。
+
+当时的 `post_train_eval.sh` 方案后来由新的 2026-12-11 评测进程取代。实际完成的评测范围、harness 和结果见本文件开头的当前进度记录；DoRA/PiSSA 后续评测由 `watch_dora_pissa_eval_20261211.sh` 接续。
+
 ## ✅ 当前 Qwen2.5-3B 冷启动准备(2026-09-17，Swift 默认)
 
 面向当前 Qwen2.5-3B + Terrabox harness 的 SFT 数据已生成并完成预检，详见 `Qwen3B_CurrentHarness_SFT_冷启动流程_20260916.md`。
@@ -11,7 +56,7 @@
 关键结论：
 
 - 数据目录：`data/oea_current_harness_sft/`，保留原始 `data/oea_full_sft/` 不动。
-- Swift 训练输入：`swift_train_messages.jsonl` / `swift_eval_messages.jsonl`，只保留 `messages` 列；原始 `train.jsonl` / `eval.jsonl` 保留 gold 与元数据，仅用于审计，不直接喂给 Swift，避免 HF datasets 因嵌套元数据类型不一致加载失败。
+- 旧 Swift 训练输入：`swift_train_messages.jsonl` / `swift_eval_messages.jsonl` 仅保留 `messages`，现已发现其缺失工具 schemas，且旧验证集来源为 test split。它们只作为历史产物保留，不再用于新的正式 SFT。
 - 默认训练入口：`python -m terrabox.evolution.sft.runner train-swift`，后端为 `/data1/yuhongjie2/ms-swift`。
 - 训练前预检：`python -m terrabox.evolution.sft.runner swift-preflight --cuda-visible-devices <GPU> --torch-dtype auto`，会检查 CUDA 可见性、bf16/fp16 dtype、flash-attn 与 Swift CLI 路径。
 - 旧入口：`train_lora.py --chat-format auto` 仅保留为 Unsloth/TRL legacy/debug，不再作为正式 SFT 默认。

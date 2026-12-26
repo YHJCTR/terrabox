@@ -8,6 +8,7 @@ ExperienceEvo rollout-derived policy summaries and public tool schemas.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -20,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_TRAIN_DATA = REPO_ROOT / "data/oea_full_sft/openearth/train.jsonl"
 DEFAULT_TOOL_CATALOG = REPO_ROOT / "data/oea_full_sft/tools_catalog.json"
 DEFAULT_STORE = REPO_ROOT / "evolution_store/experience_evo/oea_train2000_v4_clean_longcat_20260814"
+DEFAULT_SFT_SYSTEM_PROMPT = REPO_ROOT / "tmp/agent_rl_runs/sft/qwen25_3b_real_replayed_sft_20261004/replayed_sft_v1/system_prompt.txt"
 FORBIDDEN_KEYS = {
     "task_id",
     "id",
@@ -247,42 +249,18 @@ def build_prompt(
     *,
     tool_name_style: str = "slug",
     online: bool = False,
+    system_prompt: str | None = None,
 ) -> list[dict[str, str]]:
     experience_text = f"\n\n{build_experience_block(families)}" if families else ""
-    action_note = (
-        "Use the function names exactly as exposed by the tool schemas. The Terrabox slug is shown only for audit."
-        if tool_name_style == "function_name"
-        else "Use the canonical Terrabox tool slugs exactly as shown."
-    )
-    final_note = (
-        "You may call tools over multiple turns. When enough evidence is available, produce a concise final answer."
-        if online
-        else "This RL stage trains process actions only: do not include a final answer field."
-    )
-    # Keep the tool catalog visible in text even for online Gym-env training.
-    # veRL can pass tool schemas directly to a tool-agent loop, but MS-Swift's
-    # generic Gym scheduler seeds model turns from env.reset() text and does not
-    # automatically render dataset-side tool metadata.  Embedding the compact
-    # public catalog keeps Swift GRPO aligned with the LongCat/OEA standard
-    # rollout setting: the model sees the same OEA-compatible tools, while gold
-    # labels/expected trajectories remain excluded from the prompt.
-    tool_block = "Available tools:\n" + compact_tool_catalog(tool_catalog, tool_name_style=tool_name_style)
-    system = (
-        "You are a Terrabox geospatial tool-use agent. Use tools to solve the task with observable evidence. "
-        f"{final_note}\n\n"
-        "Use only tools from the public tool schemas. Do not invent tool names or arguments. "
-        f"{action_note}\n\n"
-        "Keep every assistant turn compact: output only one JSON object, no markdown, no prose outside JSON. "
-        "The thought field must be at most 12 words; arguments must contain only values needed by the tool. "
-        "Final answers must be concise and evidence-based.\n\n"
-        "Required action-only format:\n"
-        '{"thought":"short reason","actions":[{"tool":"tool_name","arguments":{"required_arg":"value"}}]}\n\n'
-        "Invalid tool outputs: empty actions, more than one action in one turn, markdown, commentary, "
-        "or an invented tool name.\n\n"
-        f"{tool_block}"
-        f"{experience_text}"
-    )
-    user = f"Question: {task.question}"
+    if system_prompt is None:
+        system_prompt = DEFAULT_SFT_SYSTEM_PROMPT.read_text(encoding="utf-8")
+    system = system_prompt.rstrip() + experience_text
+    user = task.question
+    if online:
+        from terrabox.agent.eval_modes.common import render_task_question
+
+        user = render_task_question(user, task.images, task.data_files, task.data_dir)
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
     if task.images:
         user += "\n\nImage files:\n" + "\n".join(f"- {path}" for path in task.images)
     if task.data_files:
@@ -337,8 +315,14 @@ def build_verl_rows(
     data_source: str = "oea_experience_evo_rl_strict",
     online: bool = False,
     artifact_root: str | Path | None = None,
+    system_prompt: str | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    resolved_artifact_root = (
+        str(Path(artifact_root or "tmp/experience_evo_rl/online_artifacts").expanduser().resolve())
+        if online
+        else None
+    )
     prompt_k = top_k if prompt_top_k is None else prompt_top_k
     reward_k = top_k if reward_top_k is None else reward_top_k
     for sample_index, task in enumerate(tasks):
@@ -359,7 +343,7 @@ def build_verl_rows(
                         "images": list(task.images),
                         "data_files": list(task.data_files),
                         "data_dir": task.data_dir,
-                        "artifact_root": str(artifact_root or "tmp/experience_evo_rl/online_artifacts"),
+                        "artifact_root": resolved_artifact_root,
                     }
                 }
         rows.append(
@@ -372,6 +356,7 @@ def build_verl_rows(
                     prompt_families,
                     tool_name_style=tool_name_style,
                     online=online,
+                    system_prompt=system_prompt,
                 ),
                 "reward_model": {"ground_truth": json.dumps(reward_policy_payload(reward_families, tool_catalog), ensure_ascii=False)},
                 "extra_info": {
@@ -451,10 +436,16 @@ def prepare_dataset(
     parquet: bool = True,
     online: bool = False,
     artifact_root: str | Path | None = None,
+    system_prompt_file: str | Path = DEFAULT_SFT_SYSTEM_PROMPT,
 ) -> dict[str, Any]:
     tasks = load_public_tasks(task_file, limit=limit)
     catalog = load_tool_catalog(tool_catalog_file)
     families = load_experience_families(store_dir)
+    prompt_path = Path(system_prompt_file)
+    prompt_bytes = prompt_path.read_bytes()
+    system_prompt = prompt_bytes.decode("utf-8")
+    if not system_prompt.strip():
+        raise ValueError(f"SFT system prompt is empty: {prompt_path}")
     rows = build_verl_rows(
         tasks,
         tool_catalog=catalog,
@@ -465,6 +456,7 @@ def prepare_dataset(
         data_source="oea_experience_evo_rl_online" if online else "oea_experience_evo_rl_strict",
         online=online,
         artifact_root=artifact_root,
+        system_prompt=system_prompt,
     )
     leak_scan = scan_forbidden_payload(rows)
     if not leak_scan["ok"]:
@@ -484,6 +476,8 @@ def prepare_dataset(
         "task_file": str(task_file),
         "store_dir": str(store_dir),
         "tool_catalog_file": str(tool_catalog_file),
+        "system_prompt_file": str(system_prompt_file),
+        "system_prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
         "num_tasks": len(tasks),
         "num_families": len(families),
         "train_rows": len(train_rows),
@@ -506,6 +500,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build strict ExperienceEvo-guided veRL data")
     parser.add_argument("--task-file", default=str(DEFAULT_TRAIN_DATA))
     parser.add_argument("--tool-catalog", default=str(DEFAULT_TOOL_CATALOG))
+    parser.add_argument("--system-prompt-file", default=str(DEFAULT_SFT_SYSTEM_PROMPT))
     parser.add_argument("--store-dir", default=str(DEFAULT_STORE))
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--limit", type=int)
@@ -530,6 +525,7 @@ def main() -> None:
         parquet=not args.no_parquet,
         online=args.online,
         artifact_root=args.artifact_root,
+        system_prompt_file=args.system_prompt_file,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
 

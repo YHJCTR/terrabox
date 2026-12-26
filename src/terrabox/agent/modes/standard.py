@@ -38,7 +38,8 @@ logger = logging.getLogger(__name__)
 
 class StandardAgentState(TypedDict, total=False):
     messages: Annotated[list, add_messages]
-    approval_blocked: bool
+    approval_decisions: dict[str, str]
+    finalizing: bool
 
 
 def _inject_rag_context(user_message: str, user, db: Session) -> str:
@@ -261,10 +262,10 @@ def _bucket_for_tool_slug(slug: str) -> str:
 
 def _last_tool_calls(state: dict) -> list[dict]:
     messages = state.get("messages") or []
-    if not messages:
-        return []
-    last = messages[-1]
-    return list(getattr(last, "tool_calls", []) or [])
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return list(getattr(message, "tool_calls", []) or [])
+    return []
 
 
 def _tool_call_needs_human_approval(call: dict, config) -> bool:
@@ -285,14 +286,60 @@ def _tool_call_needs_human_approval(call: dict, config) -> bool:
 def _route_after_standard_agent(state: dict, config):
     calls = _last_tool_calls(state)
     if not calls:
-        return END
+        # Every completed tool loop passes through the final answer writer.
+        # This also handles failed/insufficient tool evidence explicitly.
+        return "finalize"
     if any(_tool_call_needs_human_approval(call, config) for call in calls):
         return "approval_gate"
     return "tools"
 
 
 def _route_after_approval_gate(state: dict):
-    return "agent" if state.get("approval_blocked") else "tools"
+    # A denied call is returned to the model as a failed ToolMessage by the
+    # tools node; it must not discard approved calls from the same AI turn.
+    return "tools"
+
+
+def _make_finalizer_node(llm):
+    """Ask the model to summarize all accumulated tool evidence for the user."""
+    def finalizer(state: StandardAgentState):
+        messages = list(state.get("messages") or [])
+        evidence: list[str] = []
+        for message in messages:
+            if not isinstance(message, ToolMessage):
+                continue
+            raw = message.content
+            if isinstance(raw, dict):
+                raw = raw.get("text") or raw.get("answer") or raw.get("output") or raw
+            text = str(raw or "").replace("\\n", " ").strip()
+            # Keep evidence bounded and remove protocol-only wrappers.
+            if len(text) > 3000:
+                text = text[:3000] + "..."
+            evidence.append(f"{getattr(message, 'name', 'tool')}: {text}")
+        prompt = SystemMessage(content=(
+            "You are the final answer writer. The following is a normalized evidence "
+            "summary from all tools in this run:\n\n" + "\n".join(evidence) +
+            "\n\nAnswer the user's original question using ALL relevant evidence. "
+            "Return only concise natural-language prose suitable for a chat answer. "
+            "Never return JSON, key names such as text/output/answer, tool traces, "
+            "tables, protocol fields, or analysis. If evidence is insufficient or "
+            "a tool failed, clearly say that a reliable conclusion cannot be determined."
+        ))
+        try:
+            response = llm.invoke([prompt])
+            content = str(getattr(response, "content", "") or "").strip()
+            suspicious = (
+                '"text"' in content or '"output"' in content or
+                "本次工具调用" in content or "Tool Execution Trace" in content or
+                (content.startswith("{") and content.endswith("}")) or "| Distance" in content
+            )
+            if suspicious:
+                response = AIMessage(content="已完成工具分析，但模型返回了不可直接展示的结构化结果，暂时无法生成简洁结论。")
+        except Exception as exc:
+            logger.warning("Final answer synthesis failed: %s", exc)
+            response = AIMessage(content="无法可靠完成该任务：最终答案生成服务暂时不可用，请稍后重试。")
+        return {"messages": [response], "finalizing": True}
+    return finalizer
 
 
 def _make_standard_agent_node(llm, tools: list):
@@ -308,19 +355,20 @@ def _make_standard_agent_node(llm, tools: list):
             parsed = _parse_sft_actions_to_tool_calls(getattr(response, "content", "") or "")
             if parsed:
                 response.tool_calls = parsed
-        return {"messages": [response], "approval_blocked": False}
+        return {"messages": [response], "approval_decisions": {}}
 
     return agent_node
 
 
 def _make_standard_approval_gate_node(config):
     def approval_gate_node(state: StandardAgentState):
-        blocked_messages: list[ToolMessage] = []
+        decisions: dict[str, str] = {}
         for call in _last_tool_calls(state):
             if not _tool_call_needs_human_approval(call, config):
                 continue
             name = str(call.get("name") or "")
             slug = _tool_name_to_slug(name)
+            call_id = str(call.get("id") or "")
             try:
                 require_human_approval_before_tool(
                     tool_slug=slug,
@@ -329,15 +377,10 @@ def _make_standard_approval_gate_node(config):
                     step_id=None,
                     config=config,
                 )
+                decisions[call_id] = "approved"
             except Exception as exc:
-                blocked_messages.append(
-                    ToolMessage(
-                        content=f"Tool execution error: Tool execution blocked before start: {exc}",
-                        tool_call_id=str(call.get("id") or ""),
-                        name=name,
-                    )
-                )
-        return {"messages": blocked_messages, "approval_blocked": bool(blocked_messages)}
+                decisions[call_id] = f"denied: {exc}"
+        return {"approval_decisions": decisions}
 
     return approval_gate_node
 
@@ -347,24 +390,33 @@ def _make_standard_tools_node(tools: list):
 
     def tools_node(state: StandardAgentState):
         outputs: list[ToolMessage] = []
+        approval_decisions = state.get("approval_decisions") or {}
         for call in _last_tool_calls(state):
             name = str(call.get("name") or "")
-            tool = tools_by_name.get(name)
-            if tool is None:
-                result = f"Tool execution error: Tool not found: {name}"
+            call_id = str(call.get("id") or "")
+            decision = approval_decisions.get(call_id, "")
+            if decision.startswith("denied"):
+                reason = decision.partition(":")[2].strip()
+                result = "Tool execution error: Human approval denied"
+                if reason:
+                    result += f": {reason}"
             else:
-                try:
-                    result = tool.invoke(call.get("args") or {})
-                except Exception as exc:
-                    result = f"Tool execution error: {type(exc).__name__}: {exc}"
+                tool = tools_by_name.get(name)
+                if tool is None:
+                    result = f"Tool execution error: Tool not found: {name}"
+                else:
+                    try:
+                        result = tool.invoke(call.get("args") or {})
+                    except Exception as exc:
+                        result = f"Tool execution error: {type(exc).__name__}: {exc}"
             outputs.append(
                 ToolMessage(
                     content=str(result),
-                    tool_call_id=str(call.get("id") or ""),
+                    tool_call_id=call_id,
                     name=name,
                 )
             )
-        return {"messages": outputs, "approval_blocked": False}
+        return {"messages": outputs, "approval_decisions": {}}
 
     return tools_node
 
@@ -374,12 +426,13 @@ def build_standard_graph(llm, tools: list, config):
     builder.add_node("agent", _make_standard_agent_node(llm, tools))
     builder.add_node("approval_gate", _make_standard_approval_gate_node(config))
     builder.add_node("tools", _make_standard_tools_node(tools))
+    builder.add_node("finalize", _make_finalizer_node(llm))
 
     builder.set_entry_point("agent")
     builder.add_conditional_edges(
         "agent",
         lambda state: _route_after_standard_agent(state, config),
-        {"approval_gate": "approval_gate", "tools": "tools", END: END},
+        {"approval_gate": "approval_gate", "tools": "tools", "finalize": "finalize", END: "finalize"},
     )
     builder.add_conditional_edges(
         "approval_gate",
@@ -387,6 +440,7 @@ def build_standard_graph(llm, tools: list, config):
         {"tools": "tools", "agent": "agent"},
     )
     builder.add_edge("tools", "agent")
+    builder.add_edge("finalize", END)
     return builder.compile()
 
 
@@ -464,6 +518,107 @@ def _append_tool_transparency_to_final(state: dict | None) -> str:
         return ""
     final.content = f"{current.rstrip()}\n\n{transparency}" if current.strip() else transparency
     return transparency
+
+
+def _terminate_answer(state: dict | None) -> str:
+    """Extract the answer submitted through the OEA-compatible terminate tool."""
+    if not state or "messages" not in state:
+        return ""
+    for message in reversed(state["messages"]):
+        if not isinstance(message, ToolMessage):
+            continue
+        name = str(getattr(message, "name", "") or "")
+        if name not in {"terminate", "compute__terminate", "compute.terminate"}:
+            continue
+        content = message.content
+        if isinstance(content, dict):
+            value = content.get("answer") or content.get("ans") or content.get("output")
+            if value:
+                return str(value)
+        text = str(content or "")
+        if text:
+            return text
+    return ""
+
+
+def _assistant_final_answer(state: dict | None) -> str:
+    """Return the final natural-language assistant message, if present."""
+    if not state:
+        return ""
+    messages = state.get("messages") or []
+    if not messages:
+        return ""
+    final = messages[-1]
+    if not isinstance(final, AIMessage) or getattr(final, "tool_calls", None):
+        return ""
+    content = final.content
+    if isinstance(content, dict):
+        content = content.get("answer") or content.get("output") or content.get("text") or ""
+    return str(content or "").strip()
+
+
+def _human_readable_answer(answer: str) -> str:
+    """Keep the final response concise enough for the Agent conversation."""
+    text = str(answer or "").strip()
+    if not text:
+        return ""
+    # Prefer an explicit corrected/final answer line from verbose OEA reports.
+    import re
+    # Normalize leaked JSON/text wrapper before extracting the actual result.
+    text = text.replace('\\n', ' ').replace('\\"', '"')
+    text = re.sub(r'^[\s\"{}]*text\s*:\s*\"?', '', text, flags=re.IGNORECASE)
+    leaked = re.search(
+        r"([A-Z][^,\n]+?)\s*,?\s*(?:and\s+)?([A-Z][^,\n]+?)\s+(?:,\s*)?"
+        r"(?:distance\s*=\s*|Road-network distance\s*:\s*)([\d,]+(?:\.\d+)?)\s*(?:m|meters?)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if leaked and ("Distances" in text or "Road-network" in text):
+        return f"Closest pair: {leaked.group(1).strip()} and {leaked.group(2).strip()}\nRoad-network distance: {leaked.group(3)} meters"
+    matches = re.findall(
+        r"(?:corrected final answer|final answer)\s*:?\s*(.+?)(?:\n|$)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if matches:
+        text = matches[-1].strip().strip("*")
+    # If a report contains a clear closest-pair sentence, retain only that
+    # sentence and its distance rather than the full table and trace.
+    match = re.search(
+        r"(?:closest pair is|closest pair:)\s*(.+?)(?:\.|\n).*?"
+        r"(?:distance(?: of|:)?)\s*([\d,]+(?:\.\d+)?)\s*meters?",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if match:
+        return f"Closest pair: {match.group(1).strip()}\nRoad-network distance: {match.group(2)} meters"
+    marker = text.find("本次工具调用：")
+    if marker >= 0:
+        text = text[:marker].strip()
+    return text[:1200].strip()
+
+
+def _evidence_fallback_answer(state: dict | None) -> str:
+    """Produce a compact answer when the model stops after a tool result."""
+    if not state:
+        return ""
+    import re
+    texts: list[str] = []
+    for message in reversed(state.get("messages") or []):
+        if isinstance(message, ToolMessage):
+            content = message.content
+            if isinstance(content, dict):
+                content = content.get("text") or content.get("output") or content.get("answer") or ""
+            texts.append(str(content or ""))
+    joined = "\n".join(texts)
+    distances = re.findall(r"([^,\n]+?)\s*,\s*([^,\n]+?),\s*distance=([\d.]+)\s*m", joined)
+    if distances:
+        best = min(distances, key=lambda item: float(item[2]))
+        return f"Closest pair: {best[0].strip()} and {best[1].strip()}\nRoad-network distance: {best[2]} meters"
+    # Never expose arbitrary raw tool payloads as the final answer.
+    if any(text.lower().startswith("tool execution error") for text in texts):
+        return "无法可靠完成该任务：至少一个工具调用失败，请检查工具错误信息后重试。"
+    return ""
 
 
 def run_standard_agent(
@@ -557,6 +712,7 @@ async def stream_standard_agent(
 
     parser = ThinkParser()
     final_state: dict | None = None
+    last_message_state: dict | None = None
 
     try:
         import asyncio as _asyncio
@@ -606,7 +762,17 @@ async def stream_standard_agent(
                 elif etype == "on_chain_end":
                     output = event.get("data", {}).get("output") or {}
                     if isinstance(output, dict) and "messages" in output:
-                        final_state = output
+                        # LangGraph emits an on_chain_end event for every node.
+                        # The last event is often the tools node, whose output
+                        # ends in ToolMessage and has no user-facing answer.
+                        # Keep only a terminal AI message (without pending
+                        # tool calls) as the stream's final state.
+                        messages = output.get("messages") or []
+                        if messages:
+                            last_message_state = output
+                            last = messages[-1]
+                            if isinstance(last, AIMessage) and not getattr(last, "tool_calls", None):
+                                final_state = output
 
                 for sse in drain_events_as_sse(drain_events):
                     yield sse
@@ -629,7 +795,30 @@ async def stream_standard_agent(
         if text:
             yield f"data: {json.dumps({'type': ptype, 'token': text}, ensure_ascii=False)}\n\n"
 
+    if final_state is None:
+        final_state = last_message_state
+
+    # OEA-compatible agents submit their final answer through compute.terminate.
+    # That result is a ToolMessage, so it must be promoted to a normal response
+    # even when no terminal AIMessage was emitted after the tool call.
+    answer = _terminate_answer(final_state)
+    terminal_tool_answer = bool(answer)
+    if not answer:
+        answer = _assistant_final_answer(final_state)
+    if not answer:
+        answer = _evidence_fallback_answer(final_state)
+    if answer:
+        answer = _human_readable_answer(answer)
+    if answer and final_state is not None:
+        messages = list(final_state.get("messages") or [])
+        if terminal_tool_answer or not (messages and isinstance(messages[-1], AIMessage)):
+            messages.append(AIMessage(content=answer))
+        else:
+            messages[-1].content = answer
+        final_state = {**final_state, "messages": messages}
     transparency = _append_tool_transparency_to_final(final_state)
+    if answer:
+        yield f"data: {json.dumps({'type': 'response', 'token': answer}, ensure_ascii=False)}\n\n"
     if transparency:
         token = "\n\n" + transparency
         yield f"data: {json.dumps({'type': 'response', 'token': token}, ensure_ascii=False)}\n\n"

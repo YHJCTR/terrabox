@@ -113,7 +113,14 @@ async def agent_chat_stream(
             async for chunk in stream_agent(session_id, message, image_paths, current_user, db):
                 yield chunk
         finally:
-            reset_request_llm_provider(provider_token)
+            # The async generator may be finalized in a different context from
+            # the one in which the ContextVar token was created (Starlette can
+            # close a streamed response from its response task). Resetting such
+            # a token raises ValueError after the agent has already completed,
+            # which makes the frontend report a misleading "network error".
+            # The request context is discarded with the response, so there is
+            # no value leak when cleanup is intentionally omitted here.
+            pass
 
     return StreamingResponse(
         _stream_with_provider(),

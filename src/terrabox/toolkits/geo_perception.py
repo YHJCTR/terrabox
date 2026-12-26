@@ -371,6 +371,14 @@ def _initial_vlm_output_budget(requested: Any, *, context_length: int | None = N
     return max(1, min(requested_tokens, safe_limit))
 
 
+def _vlm_request_timeout_seconds() -> int:
+    """Return the host-side HTTP inference timeout for the local VLM service."""
+    try:
+        return max(5, int(os.environ.get("TERRABOX_VLM_REQUEST_TIMEOUT_SECONDS", "900")))
+    except (TypeError, ValueError):
+        return 900
+
+
 def _call_service(manager, url: str, payload: dict, timeout: int = 120) -> dict:
     """Start *manager* if not running, POST to *url*, return parsed JSON or error dict."""
     service = _service_name_for_manager(manager)
@@ -585,6 +593,9 @@ def _extract_mask_pixel_counts(result_summary: dict[str, Any]) -> list[int]:
 
 def vlm_analyze_handler(arguments: Dict[str, Any], context: Any, account: Any) -> Dict[str, Any]:
     """Handler for VLM multi-image analysis."""
+    call_started = time.monotonic()
+    trace_id = (context or {}).get("trace_id") if isinstance(context, dict) else None
+    request_id = str(trace_id or uuid.uuid4().hex[:12])
     raw_images = (
         arguments.get("images")
         or arguments.get("image")
@@ -644,20 +655,40 @@ def vlm_analyze_handler(arguments: Dict[str, Any], context: Any, account: Any) -
         arguments.get("max_tokens", default_max_tokens)
     )
     
+    lock_started = time.monotonic()
+    logger.info("VLM call %s waiting for service lock", request_id)
     try:
         lock_ctx = _service_call_lock("vlm")
         lock_ctx.__enter__()
     except Exception as e:
+        logger.exception("VLM call %s could not acquire service lock", request_id)
         return {"status": "error", "message": f"Failed to acquire VLM service lock: {str(e)}"}
+    logger.info(
+        "VLM call %s acquired service lock after %.1fs; images=%d max_tokens=%d",
+        request_id,
+        time.monotonic() - lock_started,
+        len(image_paths),
+        max_tokens,
+    )
 
     try:
         try:
+            startup_started = time.monotonic()
+            logger.info("VLM call %s starting local vLLM service", request_id)
             vllm_manager.start_service()
+            logger.info(
+                "VLM call %s local vLLM service ready after %.1fs at %s",
+                request_id,
+                time.monotonic() - startup_started,
+                vllm_manager.API_BASE,
+            )
         except Exception as e:
+            logger.exception("VLM call %s failed while starting local vLLM", request_id)
             return {"status": "error", "message": f"Failed to start AI Service: {str(e)}"}
 
         try:
             message_content = [{"type": "text", "text": prompt}]
+            encoding_started = time.monotonic()
 
             for idx, path in enumerate(image_paths):
                 clean_path = str(path).strip()
@@ -665,12 +696,27 @@ def vlm_analyze_handler(arguments: Dict[str, Any], context: Any, account: Any) -
                     logger.error(f"File not found: {clean_path}")
                     return {"status": "error", "message": f"File not found on server: {clean_path}"}
 
+                file_size = os.path.getsize(clean_path)
                 b64_str = _encode_image_to_base64(clean_path)
                 message_content.append({
                     "type": "image_url",
                     "image_url": {"url": b64_str}
                 })
+                logger.info(
+                    "VLM call %s encoded image %d/%d (%d bytes)",
+                    request_id,
+                    idx + 1,
+                    len(image_paths),
+                    file_size,
+                )
+            logger.info(
+                "VLM call %s prepared %d image(s) in %.1fs",
+                request_id,
+                len(image_paths),
+                time.monotonic() - encoding_started,
+            )
         except Exception as e:
+            logger.exception("VLM call %s failed while preparing image payload", request_id)
             return {"status": "error", "message": f"Image error: {str(e)}"}
 
         api_url = f"{vllm_manager.API_BASE}/chat/completions"
@@ -682,13 +728,49 @@ def vlm_analyze_handler(arguments: Dict[str, Any], context: Any, account: Any) -
         }
 
         response = None
+        request_timeout = _vlm_request_timeout_seconds()
         for attempt in range(2):
-            response = requests.post(
+            request_started = time.monotonic()
+            logger.info(
+                "VLM call %s POST %s (attempt=%d images=%d max_tokens=%d timeout=%ds)",
+                request_id,
                 api_url,
-                headers={"Content-Type": "application/json"},
-                json=payload,
-                timeout=300,
-                proxies={"http": None, "https": None},
+                attempt + 1,
+                len(image_paths),
+                payload["max_tokens"],
+                request_timeout,
+            )
+            try:
+                response = requests.post(
+                    api_url,
+                    headers={"Content-Type": "application/json"},
+                    json=payload,
+                    timeout=(10, request_timeout),
+                    proxies={"http": None, "https": None},
+                )
+            except requests.Timeout as e:
+                elapsed = time.monotonic() - request_started
+                logger.exception(
+                    "VLM call %s HTTP request timed out after %.1fs (limit=%ds)",
+                    request_id,
+                    elapsed,
+                    request_timeout,
+                )
+                return {
+                    "status": "error",
+                    "error_type": "vlm_request_timeout",
+                    "timeout_seconds": request_timeout,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "message": f"Local VLM inference request timed out after {request_timeout} seconds: {e}",
+                }
+            except requests.RequestException as e:
+                logger.exception("VLM call %s HTTP request failed", request_id)
+                return {"status": "error", "error_type": "vlm_request_failed", "message": str(e)}
+            logger.info(
+                "VLM call %s received HTTP %s after %.1fs",
+                request_id,
+                response.status_code,
+                time.monotonic() - request_started,
             )
             if response.status_code == 200:
                 break
@@ -720,6 +802,11 @@ def vlm_analyze_handler(arguments: Dict[str, Any], context: Any, account: Any) -
                 bboxes = _json.loads(m.group(1))
             except Exception:
                 bboxes = []
+        logger.info(
+            "VLM call %s completed successfully in %.1fs",
+            request_id,
+            time.monotonic() - call_started,
+        )
         return {
             "status": "success",
             "analysis": content,
@@ -728,10 +815,18 @@ def vlm_analyze_handler(arguments: Dict[str, Any], context: Any, account: Any) -
             "max_tokens_used": payload["max_tokens"],
         }
     except Exception as e:
+        logger.exception("VLM call %s failed after %.1fs", request_id, time.monotonic() - call_started)
         return {"status": "error", "message": f"Connection failed: {str(e)}"}
     finally:
+        cleanup_started = time.monotonic()
         _stop_tool_service_after_call(vllm_manager)
         lock_ctx.__exit__(None, None, None)
+        logger.info(
+            "VLM call %s released service lock; cleanup=%.1fs total=%.1fs",
+            request_id,
+            time.monotonic() - cleanup_started,
+            time.monotonic() - call_started,
+        )
 
 
 
