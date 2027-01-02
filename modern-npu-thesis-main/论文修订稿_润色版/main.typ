@@ -40,7 +40,7 @@
 
       （3）分析了小规模开源遥感智能体的微调与强化学习瓶颈，并提出了基于空间数据依赖与信用分配的强化学习方法。基于Qwen2.5-3B的对照实验表明，统一格式且覆盖全目录的微调是小模型掌握视觉工具的前提，也查明了常规强化学习因浅层奖励不合理与高截断率而停滞的原因。在此基础上，该方法读取影像与GeoPackage文件头、图层目录和参数来源构建数据依赖图，用四类错因门控剔除外部异常和上游缺层，滤掉无区分度样本后沿依赖边将下游核验与答案依据传回关键步骤，且仅在动作部分更新参数。在OpenEarthAgent上与多种微调及在线强化学习方法对比，该方法同时提高了问答准确率、工具顺序匹配度与出图交付表现，综合效果优于现有方法。
 
-      综上，本文从单步经验复用、静态提示词演化与小模型强化学习三个层面改进了多步遥感工具决策，为复杂地理空间分析流程的可靠自动化提供了新的思路与实验依据。
+      综上，本文系统提升了多模态遥感智能体在复杂工具链中的调用准确性与运行稳定性，为地理空间分析流程的可靠自动化提供了方法支撑与实验依据。
     ],
     keywords: ("多模态遥感智能体", "数据状态转移", "经验自进化", "静态提示词优化", "空间数据依赖", "强化学习"),
   ),
@@ -56,9 +56,9 @@
 
       Second, we propose Trajectory-Diagnosed Prompt Evolution (TDPE). TDPE replaces whole-prompt rewriting with nine types of local patches carrying explicit trigger conditions and applicable scopes, checked for conflicts and task leakage prior to compilation. Updates proceed in two stages: Stage 1 filters out external service faults to extract recurring model-side rule gaps, while Stage 2 compares paired trajectories across versions on the same tasks, prioritizing degraded cases to tighten overly broad rules under multi-metric validation gating. Comparative, ablation, and repeated-run evaluations against existing prompt-evolution baselines across OpenEarthAgent and four general tool-use and security benchmarks show superior overall performance, lower tool error rates, and reliable regression protection.
 
-      Third, we analyze fine-tuning and reinforcement learning bottlenecks for compact remote-sensing agents and propose Spatial Data-Dependency Credit Assignment (SDCA). Controlled experiments on Qwen2.5-3B show that format-aligned fine-tuning covering the full tool catalog is essential for visual perception routing and clarify why standard trajectory-level RL stalls under shallow reward mismatch and heavy truncation. SDCA directly inspects raster and GeoPackage headers, layer catalogs, and cross-tool argument provenance to build spatial data-dependency graphs, applies four-class root-cause gating to exclude external faults and cascaded missing-layer errors, filters flat rollout groups, propagates downstream verification and terminal evidence along dependency edges, and updates weights strictly on model action spans. Compared with multiple fine-tuning and online RL baselines on OpenEarthAgent without ground-truth labels, SDCA simultaneously improves answer accuracy, exact ordered tool matching, and visual delivery, outperforming existing methods overall.
+      Third, we analyze fine-tuning and reinforcement learning bottlenecks for compact remote-sensing agents and propose Spatial Data-Dependency Credit Assignment (SDCA). Controlled experiments on Qwen2.5-3B show that format-aligned fine-tuning covering the full tool catalog is essential for visual perception routing and clarify why standard trajectory-level RL stalls under shallow reward mismatch and heavy truncation. SDCA directly inspects raster and GeoPackage headers, layer catalogs, and cross-tool argument provenance to build spatial data-dependency graphs, applies four-class root-cause gating to exclude external faults and cascaded missing-layer errors, filters flat rollout groups, propagates downstream verification and terminal evidence along dependency edges, and updates weights strictly on model action spans. Compared with multiple fine-tuning and online RL baselines on OpenEarthAgent, SDCA simultaneously improves answer accuracy, exact ordered tool matching, and visual delivery, outperforming existing methods overall.
 
-      Taken together, DSTE, TDPE, and SDCA systematically improve multi-step remote-sensing tool decisions across step-level experience reuse, static prompt evolution, and compact-model reinforcement learning, providing a practical methodological and experimental foundation for dependable automated geospatial analysis.
+      Taken together, DSTE, TDPE, and SDCA improve tool-calling accuracy and execution stability in multi-step remote-sensing workflows, providing a practical methodological and experimental foundation for automated geospatial analysis.
     ],
     keywords: ("multimodal remote-sensing agents", "data-state transitions", "experience self-evolution", "static prompt optimization", "spatial data dependency", "reinforcement learning"),
   ),
@@ -156,7 +156,7 @@
 
     == TDPE条件补丁示例
 
-    下表展示了TDPE阶段二经配对退化诊断收窄、并通过静态冲突检查的典型条件补丁结构（面向遥感多时相重复调用防误拦场景）。阶段一生成的宽泛禁重规则容易误伤双年份指数对比任务，经阶段二配对样本对比收窄触发条件后，既保留了合法多时相复用，又维持了对原地重复报错的拦截能力。
+    下表展示了TDPE阶段二经配对退化诊断收窄、并通过静态冲突检查的典型条件补丁结构（面向遥感多时相重复调用防误拦场景）。阶段一生成的宽泛禁重规则容易误拦双年份指数对比任务，经阶段二配对样本对比收窄触发条件后，既保留了合法多时相复用，又维持了对相同参数重复报错的拦截能力。
 
     #captab(
       caption: [TDPE阶段二收窄后的遥感多时相条件协议补丁结构范例],
@@ -200,7 +200,7 @@
 
     == 评测设置与统计说明
 
-    全篇实验均按任务编号记录原始输入摘要、多轮模型请求、工具调用与参数、工具返回结果、数据引用、终止状态与资源消耗。所有主表均在固定任务集上统计，保留失败与空回答，工具序列指标按完整调用序列计算。第2章经验库由OpenEarthAgent完整训练集轨迹离线构建并在测试期冻结。第3章API-Bank、tau2-bench、StableToolBench与AgentDojo采用固定数据划分与统一调用上限，验证集用于候选门控，独立测试集用于泛化评测。第4章Qwen2.5-3B实验覆盖同一1162道测试题并统一由DeepSeek-V4.1-Flash判分，与第2章LongCat自评口径分开报告。
+    全篇实验均按任务编号记录原始输入摘要、多轮模型请求、工具调用与参数、工具返回结果、数据引用、终止状态与资源消耗。所有主表均在固定任务集上统计，保留失败与空回答，工具序列指标按完整调用序列计算。第2章经验库由OpenEarthAgent完整训练集轨迹离线构建并在测试期冻结。第3章API-Bank、tau2-bench、StableToolBench与AgentDojo采用固定数据划分与统一调用上限，验证集用于候选门控，独立测试集用于泛化评测。第4章Qwen2.5-3B系列实验在同一1162道测试题上统一采用DeepSeek-V4.1-Flash作为裁判模型独立评测。
 
     == 运行环境与工具缓存配置
 
@@ -214,7 +214,7 @@
 
     == SDCA在线多轮强化学习实验环境与超参数配置
 
-    第4章SDCA在线多轮强化学习所采用的完整训练环境、优化器参数、回报权重、单步分值与超限阈值汇总如下表，所有权重与阈值均在训练前按$[-1, 1]$回报区间和错误严重度固定，训练期间不接触测试集标签。
+    第4章SDCA在线多轮强化学习所采用的训练环境、优化器参数、回报权重、单步分值与开销阈值汇总如下表。
 
     #captab(
       caption: [SDCA在线多轮强化学习实验环境与完整超参数配置],
@@ -235,7 +235,7 @@
         [优化器与截断正则], [AdamW，$upright("lr") = 1 times 10^(-6)$，$beta = 0.01$，上截断$0.28$], [按动作区间有效掩码独立归一化，采用低方差KL正则],
         [SDCA信用与门控], [回传折扣$gamma = 0.5$，融合$lambda = 0.35$，分差阈值$tau_upright("spread") = 0.05$], [单步分值$d_i$：通过$+1.0$、模型错$-1.0$、空返回$-0.25$、冗余$-0.5$],
         [回报权重与阈值], [$w_0 = 0.15$，$w_s = 0.75$，$w_e = 0.45$，$w_emptyset = 0.20$，$w_a = 0.05$（上限$0.10$），$w_upright("term") = 0.25$，$w_upright("done") = 0.10$], [开销阈值$C > 8$（上限$0.30$）、$T > 14$（$0.10$）、$L_upright("tok") > 2500$（上限$0.10$），冗余$-0.12$/次（上限$0.36$），$e_upright("term")$对合格出图取$+1.0$、空泛总结取$-0.75$、无依据绘图取$-0.80$],
-        [评测隔离协议], [独立测试集与配对Bootstrap检验], [训练期不接触测试标签，普通答案统一由DeepSeek-V4.1-Flash判分],
+        [评测隔离协议], [独立测试集与配对Bootstrap检验], [独立测试集评测，普通答案统一由DeepSeek-V4.1-Flash判分],
       )
     ]
   ],
